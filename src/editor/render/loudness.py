@@ -1,0 +1,516 @@
+"""Ganho estático de normalização da timeline, medido em malha fechada (phase 15, decisões 2, 3 e 4).
+
+Responsabilidade: com `audio_processing.normalize_loudness` ligado, o plano declara um alvo de sonoridade integrada
+(`target_lufs`); aqui se descobre o ÚNICO ganho em dB, igual para a timeline inteira, que o põe nesse alvo, e se informa a
+sonoridade realmente obtida. O `loudnorm` dinâmico que existia antes media o mix por janela e entregava 2,2 a 4,4 LU
+abaixo do alvo no episódio de referência (S04E44), então o alvo agora é um ganho estático (`volume` antes do limiter,
+`ffmpeg_graph._audio_processing_filters`) calculado medindo o resultado de verdade.
+
+Fluxo da malha (`solve_gain`, sem FFmpeg, é a regra pura; `measure_gain` liga ela ao FFmpeg):
+1. mede o áudio do plano com ganho 0 dB (a cadeia inteira: mix, limiter se houver, AAC);
+2. corrige o ganho pelo delta medido até o alvo, no máximo `MAX_CORRECTIONS` vezes depois da primeira medição, usando a
+   inclinação observada entre as duas últimas medições (a resposta do limiter ao ganho é côncava: perto do platô a
+   correção pelo delta puro subestimaria);
+3. devolve a melhor medição, nunca um ganho que não foi medido: a sonoridade informada é a do ganho aplicado.
+
+Medição: o áudio do plano (`build_review_audio_graph`, o mesmo mix da full e da preview) é codificado em AAC 192k, como na
+full, e o AAC é medido a 192 kHz com `ebur128=peak=true` (pico real entre amostras). O pico vem do AAC e não do PCM
+porque o encoder acrescenta 1,4 a 2,6 dB de pico sobre o PCM que recebe (phase 10), e sem limiter nada no grafo o contém.
+Com limiter a margem de 4 dB (`ffmpeg_graph.LIMITER_MARGIN_DB`) não basta com o limiter muito empurrado: no S04E44, alvo -9
+LUFS e teto -2,5 dBFS, o ganho de +30 dB deu pico real de -1,5 dBFS no AAC, 1 dB acima do teto (excesso de 5 dB sobre o
+`alimiter`). Por isso a malha confere o pico do AAC nos dois casos, contra o teto do limiter ou contra
+`NO_LIMITER_PEAK_CEILING_DBFS`, e só devolve ganho de pico válido.
+
+Registro (D5): o ganho medido custa minutos num episódio inteiro, então ele fica em `.tmp/.review-cache` (`<chave>.gain`),
+com a chave do áudio contínuo da revisão (`live.review_audio_key`: grafo de áudio sem o ganho, fontes, alvo e teto),
+dono do mesmo cache e da mesma prova de propriedade das janelas (`ui/review.py`: marcador, manifesto, identidade, sem link
+nem alias de fonte), sujeito ao teto, à pressão de disco e ao `ui clean`. Quem lê é a full, a preview e a revisão, e o
+mesmo valor entra nos quatro grafos. Valor lido do disco passa por `decode_gain` (número finito entre -30 e +30 dB):
+adulterado é recusado e o ganho é recalculado, nunca vira filtro. `measure_timeline` é o caminho da CLI (full e preview, com
+o cache como melhoria: falha ao ler ou gravar só significa medir de novo ou usar o valor em memória); a interface mede
+pelo próprio gerenciador (`ui/review.py`), pelas vagas de FFmpeg da sessão.
+
+Alvo inalcançável (D3): sem limiter o ganho é limitado para o pico real do MP4 ficar em
+`NO_LIMITER_PEAK_CEILING_DBFS` ou abaixo, e com limiter a sonoridade tem platô; nos dois casos sai o melhor resultado, com
+`within_tolerance=False` (o aviso do envelope), sem falhar.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+from .. import dependencies, process
+from ..analysis.audio import _parse_ebur128_report
+from ..contracts import CliError, EXIT_CODES
+from ..workdir import FullLayout, PreviewLayout
+from .ffmpeg_graph import (
+    AUDIO_GAIN_MAX_DB,
+    AUDIO_GAIN_MIN_DB,
+    FfmpegGraph,
+    MIXED_AUDIO_RATE_HZ,
+    _number,
+    build_review_audio_graph,
+    validated_audio_gain_db,
+)
+from .preview import (
+    FULL_AUDIO_BITRATE,
+    _build_ffmpeg_arguments,
+    _cleanup_filter_script,
+    _cleanup_staging,
+    _create_filter_script,
+    _create_staging_file,
+    _error,
+)
+
+
+TOLERANCE_LU = 1.0
+"""Distância máxima, em LU, entre a sonoridade integrada obtida e o alvo para o resultado valer como no alvo (D4)."""
+
+MAX_CORRECTIONS = 3
+"""Correções pelo delta medido depois da primeira medição (D3): no máximo 4 medições por cálculo."""
+
+CONVERGED_LU = 0.3
+"""A malha para antes do limite de correções quando o resultado já está a até este delta do alvo (e o pico, ok)."""
+
+NO_LIMITER_PEAK_CEILING_DBFS = -1.0
+"""Pico real máximo do MP4 sem limiter (D2): o ganho estático é limitado para o AAC não passar daqui."""
+
+PEAK_AIM_MARGIN_DB = 0.15
+"""Folga com que a malha mira o teto de pico sem limiter, para o AAC medido ficar igual ou abaixo dele."""
+
+SILENT_LUFS = -70.0
+"""Sonoridade integrada igual ou abaixo disto é silêncio para o ebur128 (porta absoluta): não há ganho que a leve ao alvo."""
+
+MIN_SLOPE = 0.25
+"""Piso da inclinação (LU por dB) usada na correção: o platô do limiter tem inclinação perto de zero e dividiria o
+delta por quase nada, disparando o ganho."""
+
+MIN_STEP_DB = 0.05
+"""Correção menor que isto não muda o resultado medido e encerra a malha."""
+
+GAIN_DECIMALS = 2
+"""Casas do ganho aplicado: o ganho medido e o do filtro são o mesmo número, estável como valor de cache."""
+
+SOURCE_NOT_MEASURABLE_MESSAGE = "Não foi possível medir a sonoridade da montagem."
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """Uma medição do áudio codificado da timeline com `gain_db` aplicado antes do limiter."""
+
+    gain_db: float
+    integrated_lufs: float
+    true_peak_dbfs: float
+
+
+@dataclass(frozen=True)
+class LoudnessGain:
+    """Resultado da malha: o ganho a aplicar e o que a medição dele mostrou.
+
+    `integrated_lufs` e `true_peak_dbfs` são os do `gain_db` aplicado (medidos, não estimados). `within_tolerance` é
+    falso quando o alvo não foi alcançado a até `TOLERANCE_LU` (ou, sem limiter, quando o pico passou do teto).
+    `measurements` conta as medições feitas (1 a `1 + MAX_CORRECTIONS`).
+    """
+
+    gain_db: float
+    integrated_lufs: float
+    true_peak_dbfs: float
+    target_lufs: float
+    within_tolerance: bool
+    measurements: int
+
+    def envelope(self) -> dict[str, Any]:
+        """Campo `data.audio.loudness` do envelope de `render full`: só existe com a normalização ligada (D4)."""
+
+        field: dict[str, Any] = {
+            "target_lufs": self.target_lufs,
+            "integrated_lufs": round(self.integrated_lufs, 1),
+            "true_peak_dbfs": round(self.true_peak_dbfs, 1),
+            "gain_db": self.gain_db,
+            "tolerance_lu": TOLERANCE_LU,
+            "within_tolerance": self.within_tolerance,
+        }
+        if not self.within_tolerance:
+            field["warning"] = "integrated_lufs_outside_tolerance"
+        return field
+
+
+def _next_gain(
+    samples: list[Measurement],
+    target_lufs: float,
+    peak_ceiling_dbfs: float | None,
+    peak_follows_gain: bool,
+) -> float | None:
+    """Próximo ganho a medir, ou `None` quando a malha não tem mais para onde andar.
+
+    Usa a inclinação observada entre as duas últimas medições (1 na primeira correção: abaixo do limiter o ganho soma dB a
+    dB). Sem limiter, o pico acompanha o ganho 1:1 e limita o próximo ganho a `PEAK_AIM_MARGIN_DB` abaixo do teto. Parar
+    quando a sonoridade deixou de responder ao ganho é o platô do limiter: subir mais só distorceria sem aproximar do alvo.
+    """
+
+    last = samples[-1]
+    slope = 1.0
+    if len(samples) >= 2:
+        previous = samples[-2]
+        step = last.gain_db - previous.gain_db
+        if abs(step) >= MIN_STEP_DB:
+            response = (last.integrated_lufs - previous.integrated_lufs) / step
+            if step > 0 and response < 0.05 and last.integrated_lufs < target_lufs:
+                return None
+            slope = min(1.0, max(MIN_SLOPE, response))
+    candidate = last.gain_db + (target_lufs - last.integrated_lufs) / slope
+    # Sem limiter o pico acompanha o ganho 1:1 e limita o ganho desde já; com limiter o pico fica preso pelo `alimiter` e só
+    # entra na conta quando o AAC já passou do teto (o excesso do AAC cresce com o ganho empurrado).
+    if peak_ceiling_dbfs is not None and (peak_follows_gain or last.true_peak_dbfs > peak_ceiling_dbfs):
+        candidate = min(candidate, last.gain_db + (peak_ceiling_dbfs - PEAK_AIM_MARGIN_DB - last.true_peak_dbfs))
+    candidate = round(min(AUDIO_GAIN_MAX_DB, max(AUDIO_GAIN_MIN_DB, candidate)), GAIN_DECIMALS)
+    return None if abs(candidate - last.gain_db) < MIN_STEP_DB else candidate
+
+
+def solve_gain(
+    measure: Callable[[float], tuple[float, float]],
+    *,
+    target_lufs: float,
+    peak_ceiling_dbfs: float | None,
+    peak_follows_gain: bool = True,
+) -> LoudnessGain:
+    """Malha fechada: acha o ganho estático que leva a sonoridade integrada ao alvo, medindo o resultado.
+
+    `measure(gain_db)` devolve `(sonoridade integrada em LUFS, pico real em dBFS)` do áudio codificado com esse ganho.
+    `peak_ceiling_dbfs` é o teto de pico real do AAC que o resultado respeita: o do limiter do plano com limiter e
+    `NO_LIMITER_PEAK_CEILING_DBFS` sem ele (`None` só desliga a conferência, o que os testes da regra usam). O pico acompanha
+    o ganho 1:1 sem limiter (`peak_follows_gain=True`, o padrão: o pico limita o ganho antes de passar do teto) e fica preso
+    pelo limiter com ele (`False`: o pico só limita o ganho quando já passou do teto). Faz no máximo
+    `1 + MAX_CORRECTIONS` medições e devolve a melhor delas: entre as de pico válido, a mais perto do alvo (empate em 0,1 LU
+    fica com o menor ganho, que limita menos); se nenhuma tem pico válido, a de menor pico.
+    """
+
+    samples: list[Measurement] = []
+    gain = 0.0
+    for index in range(1 + MAX_CORRECTIONS):
+        integrated, peak = measure(gain)
+        samples.append(Measurement(gain, integrated, peak))
+        if integrated <= SILENT_LUFS:
+            break
+        peak_ok = peak_ceiling_dbfs is None or peak <= peak_ceiling_dbfs
+        if peak_ok and abs(integrated - target_lufs) <= CONVERGED_LU:
+            break
+        if index == MAX_CORRECTIONS:
+            break
+        next_gain = _next_gain(samples, target_lufs, peak_ceiling_dbfs, peak_follows_gain)
+        if next_gain is None:
+            break
+        gain = next_gain
+
+    valid = [
+        sample for sample in samples if peak_ceiling_dbfs is None or sample.true_peak_dbfs <= peak_ceiling_dbfs
+    ]
+    if valid:
+        best = min(valid, key=lambda sample: (round(abs(sample.integrated_lufs - target_lufs), 1), sample.gain_db))
+    else:
+        best = min(samples, key=lambda sample: sample.true_peak_dbfs)
+    within = (
+        bool(valid)
+        and best.integrated_lufs > SILENT_LUFS
+        and abs(best.integrated_lufs - target_lufs) <= TOLERANCE_LU
+    )
+    return LoudnessGain(
+        gain_db=best.gain_db,
+        integrated_lufs=best.integrated_lufs,
+        true_peak_dbfs=best.true_peak_dbfs,
+        target_lufs=target_lufs,
+        within_tolerance=within,
+        measurements=len(samples),
+    )
+
+
+Runner = Callable[[list[str], float], str]
+"""Executa uma passada do FFmpeg (argumentos sem o executável, duração da timeline em segundos) e devolve o `stderr`.
+
+A CLI usa `_run_ffmpeg`; a interface passa um runner que roda cada passada numa vaga de FFmpeg da sessão (`ProcessSlots`),
+para a medição respeitar o limite de processos e o encerramento por `ui stop`."""
+
+
+def _run_ffmpeg(arguments: list[str], duration_seconds: float) -> str:
+    """Executa uma passada de medição e devolve o `stderr`; falha, timeout ou ausência viram erro seguro."""
+
+    timeout_seconds = max(60.0, min(14_400.0, duration_seconds * 8 + 30))
+    try:
+        result = process.run_tool("ffmpeg", arguments, timeout_seconds=timeout_seconds)
+    except process.ProcessExecutionError as error:
+        if error.missing:
+            raise _error(
+                "DEPENDENCY_MISSING", "FFmpeg não está disponível localmente.", EXIT_CODES["DEPENDENCY"]
+            ) from error
+        raise _error("RENDER_FAILED", SOURCE_NOT_MEASURABLE_MESSAGE, EXIT_CODES["OPERATION"]) from error
+    if result.returncode != 0:
+        raise _error("RENDER_FAILED", SOURCE_NOT_MEASURABLE_MESSAGE, EXIT_CODES["OPERATION"])
+    return result.stderr
+
+
+def _measurement_arguments(
+    graph: FfmpegGraph,
+    source_records: Any,
+    staging: Path,
+    filter_script: Path,
+    duration_seconds: float,
+) -> list[str]:
+    """Comando da passada 1: as entradas e o filtro da montagem de áudio, codificados em AAC como na full.
+
+    As entradas (`-ss`/`-t` das janelas de decode, `-i`) vêm de `_build_ffmpeg_arguments`, a mesma função da full e da
+    preview, cortadas antes do filtro como `live.live_arguments` faz; a saída é só o áudio AAC 192k a 48 kHz.
+    """
+
+    full_command = _build_ffmpeg_arguments(
+        graph,
+        source_records,
+        staging,
+        filter_script=filter_script,
+        duration_seconds=duration_seconds,
+        frame_rate=None,
+        audio_bitrate=FULL_AUDIO_BITRATE,
+    )
+    filter_option = dependencies.ffmpeg_filter_option()
+    inputs = full_command[: full_command.index(filter_option)]
+    return [
+        *inputs,
+        filter_option,
+        str(filter_script),
+        "-map",
+        f"[{graph.audio_label}]",
+        "-vn",
+        "-map_metadata",
+        "-1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        FULL_AUDIO_BITRATE,
+        "-ar",
+        str(MIXED_AUDIO_RATE_HZ),
+        "-t",
+        _number(duration_seconds),
+        "-f",
+        "mp4",
+        "-y",
+        str(staging),
+    ]
+
+
+def measure_encoded_audio(
+    document: Mapping[str, Any],
+    validation: Mapping[str, Any],
+    layout: PreviewLayout | FullLayout,
+    gain_db: float,
+    runner: Runner | None = None,
+) -> tuple[float, float] | None:
+    """Mede `(LUFS integrada, pico real dBFS)` do áudio da timeline com `gain_db`, ou `None` sem áudio audível.
+
+    Duas passadas em `.tmp` do trabalho, ambas sem shell e com argumentos estruturados: (1) o grafo de áudio do plano
+    (`build_review_audio_graph` desde 0, o mesmo mix e a mesma cadeia da full) vira AAC 192k; (2) esse AAC passa por
+    `aresample=192000,ebur128=peak=true`, que dá a sonoridade integrada e o pico real entre amostras. Os dois arquivos
+    temporários saem em qualquer desfecho. `runner` troca só quem executa o FFmpeg (padrão `_run_ffmpeg`).
+    """
+
+    run = runner or _run_ffmpeg
+    graph = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain_db)
+    if graph.audio_label is None:
+        return None
+    duration = float(validation["timeline"]["duration_seconds"])
+    staging: Path | None = None
+    filter_script: Path | None = None
+    try:
+        staging = _create_staging_file(layout, "loudness")
+        filter_script = _create_filter_script(layout, graph, "loudness")
+        run(_measurement_arguments(graph, validation["sources"], staging, filter_script, duration), duration)
+        report = run(
+            [
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "info",
+                "-i",
+                str(staging),
+                "-map",
+                "0:a:0",
+                "-af",
+                f"aresample={192_000},ebur128=peak=true:framelog=quiet",
+                "-f",
+                "null",
+                os.devnull,
+            ],
+            duration,
+        )
+    finally:
+        _cleanup_staging(staging)
+        _cleanup_filter_script(filter_script)
+    try:
+        metrics = _parse_ebur128_report(report)
+    except CliError as error:
+        raise _error("RENDER_FAILED", SOURCE_NOT_MEASURABLE_MESSAGE, EXIT_CODES["OPERATION"]) from error
+    return metrics["integrated_lufs"], metrics["true_peak_dbfs"]
+
+
+def measure_gain(
+    document: Mapping[str, Any],
+    validation: Mapping[str, Any],
+    layout: PreviewLayout | FullLayout,
+    runner: Runner | None = None,
+) -> LoudnessGain | None:
+    """Mede o ganho estático do plano (sem cache), ou devolve `None` quando não há o que normalizar.
+
+    `None` sem `normalize_loudness` (o grafo e o envelope ficam os da 2.6.0) e com a timeline sem áudio audível. A malha
+    persegue o alvo sob o teto de pico real do AAC: o `ceiling_dbfs` do limiter, quando ligado, ou
+    `NO_LIMITER_PEAK_CEILING_DBFS`.
+    """
+
+    processing = validation["audio_processing"]
+    if not bool(processing.get("normalize_loudness", False)):
+        return None
+    limiter = processing.get("limiter", {})
+    limiter_on = isinstance(limiter, Mapping) and bool(limiter.get("enabled", False))
+
+    audible = True
+
+    def measure(gain_db: float) -> tuple[float, float]:
+        nonlocal audible
+        result = measure_encoded_audio(document, validation, layout, gain_db, runner)
+        if result is None:
+            audible = False
+            return SILENT_LUFS, SILENT_LUFS
+        return result
+
+    solved = solve_gain(
+        measure,
+        target_lufs=float(processing.get("target_lufs", -16)),
+        peak_ceiling_dbfs=float(limiter.get("ceiling_dbfs", -1)) if limiter_on else NO_LIMITER_PEAK_CEILING_DBFS,
+        peak_follows_gain=not limiter_on,
+    )
+    return solved if audible else None
+
+
+# --- Registro do ganho no cache da revisão (D5) ------------------------------------------------------------------
+
+GAIN_FILE_VERSION = 1
+GAIN_FILE_MAX_BYTES = 1024
+"""Tamanho máximo do `.gain` lido do disco: o conteúdo legítimo tem cerca de 200 bytes."""
+_GAIN_FIELDS = frozenset(
+    {"version", "gain_db", "integrated_lufs", "true_peak_dbfs", "target_lufs", "within_tolerance", "measurements"}
+)
+
+
+def encode_gain(gain: LoudnessGain) -> bytes:
+    """Conteúdo do `.gain` (JSON UTF-8, chaves ordenadas): o ganho aplicado e o que a medição dele mostrou."""
+
+    return json.dumps(
+        {
+            "version": GAIN_FILE_VERSION,
+            "gain_db": gain.gain_db,
+            "integrated_lufs": gain.integrated_lufs,
+            "true_peak_dbfs": gain.true_peak_dbfs,
+            "target_lufs": gain.target_lufs,
+            "within_tolerance": gain.within_tolerance,
+            "measurements": gain.measurements,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _finite_between(value: object, low: float, high: float) -> float:
+    """Número real (nem booleano) finito entre `low` e `high`, ou `ValueError`."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("número inválido")
+    if not low <= value <= high:
+        raise ValueError("número fora da faixa")
+    return float(value)
+
+
+def decode_gain(data: bytes) -> LoudnessGain | None:
+    """Lê um `.gain` e devolve o ganho, ou `None` se o conteúdo não é um registro válido (nunca levanta).
+
+    É a porta do valor que vem do disco: o ganho passa por `validated_audio_gain_db` (finito, de -30 a +30 dB), e os
+    demais campos têm faixa e tipo exatos. Conteúdo adulterado, truncado, grande demais ou de outra versão vira `None`, e
+    o chamador recalcula o ganho em vez de usar o valor.
+    """
+
+    if len(data) > GAIN_FILE_MAX_BYTES:
+        return None
+    try:
+        record = json.loads(data.decode("utf-8"))
+        if not isinstance(record, dict) or set(record) != _GAIN_FIELDS or record["version"] != GAIN_FILE_VERSION:
+            return None
+        within = record["within_tolerance"]
+        measurements = record["measurements"]
+        if type(within) is not bool or type(measurements) is not int or not 1 <= measurements <= 1 + MAX_CORRECTIONS:
+            return None
+        return LoudnessGain(
+            gain_db=validated_audio_gain_db(record["gain_db"]),
+            integrated_lufs=_finite_between(record["integrated_lufs"], -200.0, 20.0),
+            true_peak_dbfs=_finite_between(record["true_peak_dbfs"], -200.0, 20.0),
+            target_lufs=_finite_between(record["target_lufs"], -70.0, 0.0),
+            within_tolerance=within,
+            measurements=measurements,
+        )
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        return None
+
+
+def gain_key(document: Mapping[str, Any], validation: Mapping[str, Any], root: Path) -> str | None:
+    """Chave do ganho no cache: a do áudio contínuo da revisão, ou `None` sem normalização ou sem áudio audível.
+
+    O ganho é função do grafo de áudio sem o ganho, das fontes (identidade), do alvo e do teto, que são exatamente o que
+    `live.review_audio_key` já resume (o alvo entra pelo `normalize_target_lufs`); o áudio persistido tem a mesma chave
+    porque o ganho que ele leva é função dela. Mudar alvo, teto ou mix muda a chave e o ganho é medido de novo (A7).
+    `live` importa este módulo, então a importação é tardia.
+    """
+
+    if not bool(validation["audio_processing"].get("normalize_loudness", False)):
+        return None
+    from . import live
+
+    return live.review_audio_key(root, document, validation)
+
+
+def measure_timeline(
+    document: Mapping[str, Any],
+    validation: Mapping[str, Any],
+    layout: PreviewLayout | FullLayout,
+) -> LoudnessGain | None:
+    """Ganho do plano para a full e a preview da CLI: o do cache da revisão, se válido, senão medido e registrado.
+
+    `None` sem normalização ou sem áudio audível. Com o ganho no cache (provado próprio e válido, `decode_gain`) devolve-o
+    sem medir; senão mede (`measure_gain`) e o grava. Falha de leitura ou de gravação do cache nunca falha o comando:
+    leitura falha é cache vazio, e gravação que falha (inclusive disco cheio sem nada descartável, A26) deixa o valor
+    medido valendo em memória, sem derivado gravado. Esta função é da CLI; a interface mede pelas vagas da sessão.
+
+    O cache pertence a `ui/review.py` (marcador, manifesto, prova de propriedade, descarte): é a única ponta em que
+    `render/` consulta `ui/`, por importação tardia, para não duplicar nem divergir da prova de propriedade do cache.
+    ponytail: mover as primitivas de posse do cache para um módulo neutro se outra camada de render precisar delas.
+    """
+
+    key = gain_key(document, validation, layout.root)
+    if key is None:
+        return None
+    from ..ui import review as cache
+
+    try:
+        payload = cache.gain_cache_load(layout.root, key)
+    except (CliError, OSError):
+        payload = None
+    cached = None if payload is None else decode_gain(payload)
+    if cached is not None:
+        return cached
+    measured = measure_gain(document, validation, layout)
+    if measured is not None:
+        try:
+            cache.gain_cache_store(layout.root, key, encode_gain(measured))
+        except (CliError, OSError):
+            pass
+    return measured

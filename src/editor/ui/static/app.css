@@ -1,0 +1,359 @@
+/* Interface de revisão, modos Montagem e Fonte (design.md): tokens, grade e componentes.
+   Tema escuro único, valores finais do kit. Sem fonte nem recurso externo (a CSP só aceita /static/).
+   Ordem do arquivo: tokens, base, shell, barra superior, controles, palco, transporte, timeline, painel,
+   modo Fonte, popup de aprovação, toast e responsivo. O modo vem de `<html data-mode>` ("assembly" ou "source"). */
+
+/* --- Tokens (design.md, "Kit mínimo") --- */
+:root {
+  color-scheme: dark;
+  --bg-base: #121214;
+  --bg-panel: #1b1b1f;
+  --bg-raised: #26262c;
+  --bg-hover: #2f2f36;
+  --border: #34343c;
+  --text: #e6e6ea;
+  --text-muted: #9a9aa6;
+  --accent: #4c8dff;
+  --accent-text: #0b1220;
+  --playhead: #ff5c5c;
+  --selection: rgb(76 141 255 / 22%);
+  --ok: #3ecf8e;
+  --warn: #f2b84b;
+  --danger: #ff6b6b;
+  --lane-video: #3b6fd8;
+  --lane-audio: #2fa37a;
+  --lane-text: #b46ad6;
+  --lane-layer: #d08a3a;
+  --lane-caption: #c9b458;
+  --lane-discarded: #3a3a42;
+  --font-ui: system-ui, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  /* Altura da timeline: 34% da janela, mínimo 220px (também referência do toast). */
+  --timeline-h: max(220px, 34vh);
+  /* Altura da barra de transporte: linha do palco, referência do toast e da folga do painel sobreposto. */
+  --transport-h: 40px;
+}
+
+/* --- Base --- */
+html, body { height: 100%; margin: 0; overflow: hidden; }
+
+body {
+  background: var(--bg-base);
+  color: var(--text);
+  font: 13px/1.4 var(--font-ui);
+}
+
+h1, h2, p { margin: 0; }
+button, input, textarea { font: inherit; color: inherit; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.grow { flex: 1 1 auto; }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.icon { width: 20px; height: 20px; display: block; }
+.icon-small { width: 16px; height: 16px; flex: none; }
+/* Texto só para leitor de tela (rótulo do seletor de fontes). */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+[hidden] { display: none !important; }
+
+/* Foco visível em todo controle: anel de 2px na cor de ação. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- Shell: janela inteira sem rolagem da página (100dvh) --- */
+.shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-rows: 44px auto minmax(0, 1fr) var(--timeline-h);
+  grid-template-areas:
+    "topbar topbar"
+    "status status"
+    "stage panel"
+    "timeline timeline";
+  height: 100dvh;
+}
+.shell[data-panel="closed"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "topbar" "status" "stage" "timeline";
+}
+.shell[data-panel="closed"] .zone-panel { display: none; }
+
+.zone { min-width: 0; min-height: 0; }
+.zone-topbar { grid-area: topbar; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+.zone-status { grid-area: status; }
+.zone-stage { grid-area: stage; background: var(--bg-base); display: grid; grid-template-rows: auto minmax(0, 1fr) var(--transport-h); }
+.zone-stage .source-picker { grid-row: 1; }
+.zone-stage .player { grid-row: 2; }
+.zone-stage .transport { grid-row: 3; }
+.zone-timeline { grid-area: timeline; background: var(--bg-panel); border-top: 1px solid var(--border);
+  display: grid; grid-template-rows: 28px minmax(0, 1fr); position: relative; }
+.zone-panel { grid-area: panel; background: var(--bg-panel); border-left: 1px solid var(--border);
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+
+/* --- Barra superior --- */
+.zone-topbar { display: flex; align-items: center; gap: 12px; padding: 0 12px; }
+.workdir { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 28ch; }
+.hash { color: var(--text-muted); font-size: 12px; }
+/* Seletor de plano: ocupa o que o texto pede (até 24ch) e encolhe antes de qualquer outro controle da barra, com o texto
+   truncado por reticências; o contêiner e o select têm sempre a mesma largura, então nada passa por cima do vizinho. */
+.plan-picker { display: flex; align-items: center; flex: 0 1 auto; min-width: 9ch; max-width: 24ch; }
+.plan-picker .select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.plan-picker .select[aria-invalid="true"] { border-color: var(--warn, currentColor); }
+.badge { font-size: 12px; padding: 1px 8px; border-radius: 4px; border: 1px solid currentColor; white-space: nowrap; }
+/* Barra superior: os controles (modos, resolução, aprovar, painel) nunca encolhem nem ficam cortados; quem cede espaço,
+   nesta ordem, é o nome do trabalho, o seletor de plano (reticências) e os selos (reticências, com o texto no título). */
+.zone-topbar > .seg, .zone-topbar > .btn, .zone-topbar > .icon-btn { flex: none; }
+.zone-topbar > .badge { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.badge-warn { color: var(--warn); }
+.badge-ok { color: var(--ok); }
+.badge-muted { color: var(--text-muted); }
+
+/* Grupo segmentado (modo e resolução): radios nativos, estilizados como botões unidos. */
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; height: 28px; }
+.seg-item { position: relative; display: block; }
+.seg-item + .seg-item { border-left: 1px solid var(--border); }
+.seg-item input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.seg-item span { display: block; padding: 0 12px; line-height: 26px; color: var(--text-muted); white-space: nowrap; }
+.seg-item input:checked + span { background: var(--bg-hover); color: var(--text); font-weight: 600; }
+.seg-item input:disabled { cursor: not-allowed; }
+.seg-item input:disabled + span { opacity: 0.55; }
+.seg-item input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* --- Botões --- */
+.btn {
+  height: 28px; padding: 0 12px; border: 1px solid var(--border); border-radius: 4px;
+  background: transparent; cursor: pointer; white-space: nowrap;
+}
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-small { height: 24px; padding: 0 8px; font-size: 12px; }
+.btn-wide { width: 100%; }
+/* Ação primária (aprovar): o único botão preenchido da tela; o rótulo curto só existe abaixo de 1024px. */
+.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+.label-short { display: none; }
+.icon-btn {
+  width: 32px; height: 32px; padding: 0; border: 0; border-radius: 4px; background: transparent;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; color: var(--text);
+}
+.icon-btn:disabled, .icon-btn[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
+.range { accent-color: var(--accent); }
+@media (hover: hover) and (pointer: fine) {
+  .btn:not(:disabled):hover, .icon-btn:not(:disabled):not([aria-disabled="true"]):hover { background: var(--bg-hover); }
+  .btn-primary:not(:disabled):hover { background: color-mix(in srgb, var(--accent) 82%, white); }
+  .seg-item:hover input:not(:checked):not(:disabled) + span { background: var(--bg-raised); color: var(--text); }
+}
+
+/* --- Faixa de estado e aviso de tela pequena --- */
+.statusbar {
+  display: flex; align-items: center; gap: 8px; min-height: 32px; box-sizing: border-box; padding: 0 12px;
+  background: color-mix(in srgb, var(--danger) 16%, var(--bg-panel)); border-bottom: 1px solid var(--danger);
+}
+.statusbar .status-code { color: var(--danger); font-family: var(--font-mono); font-weight: 600; white-space: nowrap; }
+.statusbar .status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.narrow-note { display: none; padding: 4px 12px; font-size: 12px; background: var(--bg-raised); color: var(--text-muted); }
+
+/* --- Palco: player e quadro de scrub --- */
+.player { position: relative; min-height: 0; overflow: hidden; background: var(--bg-base); }
+.loudness-notice { position: absolute; left: 12px; top: 12px; margin: 0; padding: 4px 8px; display: flex; gap: 6px;
+  align-items: center; font-size: 12px; color: var(--text); background: var(--bg-raised); border: 1px solid var(--warn);
+  border-radius: 4px; }
+.loudness-notice[hidden] { display: none; }
+.review-status { position: absolute; left: 12px; bottom: 12px; margin: 0; padding: 4px 8px;
+  border-radius: 4px; background: var(--bg-raised); color: var(--text); font-size: 12px; }
+.player video, .player .scrub {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--bg-base);
+}
+.proxy-badge {
+  position: absolute; top: 8px; left: 8px; padding: 1px 8px; border-radius: 4px; font-size: 12px; font-weight: 600;
+  color: var(--warn); background: var(--bg-raised); border: 1px solid var(--warn);
+}
+.spinner {
+  position: absolute; top: 50%; left: 50%; width: 28px; height: 28px; margin: -14px 0 0 -14px; box-sizing: border-box;
+  border: 3px solid rgb(255 255 255 / 25%); border-top-color: var(--text); border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.overlay-msg {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: 80%; text-align: center;
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+}
+.empty-state { color: var(--text-muted); }
+#player-error { background: var(--bg-raised); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+
+/* --- Transporte --- */
+.transport {
+  display: flex; align-items: center; gap: 4px; padding: 0 8px; box-sizing: border-box;
+  background: var(--bg-panel); border-top: 1px solid var(--border); min-width: 0;
+}
+.timecode { font-size: 20px; margin: 0 12px; white-space: nowrap; }
+.tc-total, .tc-sep { color: var(--text-muted); }
+.transport .range { width: 96px; }
+/* Velocidade de reprodução: grupo segmentado à direita, junto do volume; não encolhe para não cortar os rótulos. */
+.transport .seg { flex: none; margin-right: 8px; }
+
+/* --- Timeline --- */
+.tl-toolbar { display: flex; align-items: center; gap: 12px; padding: 0 12px; border-bottom: 1px solid var(--border); min-width: 0; }
+.tl-title { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.tl-hint { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tl-toolbar .range { width: 120px; }
+.tl-scroller { position: relative; overflow: auto; min-height: 0; scrollbar-color: var(--bg-hover) var(--bg-panel); }
+.tl-scroller canvas { position: sticky; top: 0; left: 0; display: block; touch-action: none; }
+/* O canvas ocupa o scroller inteiro: o anel de foco fica por dentro, senão o overflow o cortaria. */
+.tl-scroller canvas:focus-visible { outline-offset: -2px; }
+.tl-spacer { position: absolute; top: 0; left: 0; width: 1px; height: 1px; pointer-events: none; }
+.tl-tip {
+  position: absolute; z-index: 4; max-width: 360px; padding: 4px 8px; border-radius: 4px; pointer-events: none;
+  background: var(--bg-raised); border: 1px solid var(--border); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* --- Painel do trecho --- */
+.panel-title { font-size: 14px; font-weight: 600; padding: 12px 12px 8px; }
+.panel-body { overflow: auto; padding: 0 12px 12px; min-height: 0; }
+.panel-foot { padding: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.panel-empty { color: var(--text-muted); }
+.range-box { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin-bottom: 12px; }
+.range-box dt { color: var(--text-muted); }
+.range-box dd { margin: 0; }
+.panel-section h3 { font-size: 12px; font-weight: 600; margin: 12px 0 4px; color: var(--text-muted); text-transform: none; }
+.panel-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.panel-item { background: var(--bg-raised); border-radius: 4px; padding: 4px 8px; overflow-wrap: anywhere; }
+.panel-item .item-head { font-weight: 600; }
+.panel-item .item-detail { color: var(--text-muted); font-size: 12px; }
+.panel-none { color: var(--text-muted); }
+.manual-copy p { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+.manual-copy textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; background: var(--bg-base); border: 1px solid var(--border);
+  border-radius: 4px; padding: 8px; font: 12px/1.4 var(--font-mono);
+}
+
+/* --- Modo Fonte (F6): lista de fontes, seletor, fonte só de áudio, partes usadas --- */
+:root[data-mode="source"] { --timeline-h: max(150px, 24vh); }
+
+.zone-sources {
+  grid-area: sources; display: none; grid-template-rows: auto minmax(0, 1fr); min-height: 0;
+  background: var(--bg-panel); border-right: 1px solid var(--border);
+}
+.source-list { list-style: none; margin: 0; padding: 0 0 8px; overflow: auto; min-height: 0; }
+.source-list-empty { padding: 0 12px; }
+.source-row {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; box-sizing: border-box; text-align: left;
+  padding: 6px 12px 6px 9px; border: 0; border-left: 3px solid transparent; background: transparent; cursor: pointer;
+}
+.source-row[aria-current="true"] { background: var(--bg-hover); border-left-color: var(--accent); }
+/* A lista rola e cortaria o anel de foco nas bordas: o anel fica por dentro da linha. */
+.source-row:focus-visible { outline-offset: -2px; }
+.source-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.source-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-detail { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.source-row.is-unavailable .source-name, .source-row.is-unavailable .source-detail { color: var(--danger); }
+@media (hover: hover) and (pointer: fine) {
+  .source-row:hover { background: var(--bg-hover); }
+}
+
+/* Abaixo de 1280px a lista vira este seletor, acima do player. */
+.source-picker { display: none; padding: 8px 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+.select {
+  width: 100%; height: 28px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--bg-raised); color: var(--text);
+}
+
+/* Fonte só de áudio: sem imagem, o nome da fonte no centro do player. */
+.audio-label {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; pointer-events: none;
+}
+.audio-name { font-size: 20px; font-weight: 600; max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audio-note { color: var(--text-muted); }
+
+/* Painel da fonte: situação do trecho e ação de cada parte usada. */
+.source-status { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; font-weight: 600; }
+.status-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; box-shadow: inset 0 0 0 1px var(--border); }
+.dot-used-video { background: var(--lane-video); }
+.dot-used-audio { background: var(--lane-audio); }
+.dot-partial { background: var(--warn); }
+.dot-discarded { background: var(--lane-discarded); }
+.link-btn {
+  margin-top: 4px; padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; font-size: 12px;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+
+/* --- Popup de aprovação (F8): `<dialog>` modal de 420px, entrada com opacidade e escala (200ms) --- */
+.modal {
+  width: 420px; max-width: calc(100vw - 32px); box-sizing: border-box; margin: auto; padding: 16px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--bg-raised); color: var(--text);
+}
+.modal::backdrop { background: rgb(0 0 0 / 55%); }
+.modal:focus-visible { outline: none; }
+.modal[open] { animation: modal-in 200ms ease-out; }
+@keyframes modal-in { from { opacity: 0; transform: scale(0.95); } }
+.modal-title { font-size: 14px; font-weight: 600; }
+.modal-body { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.modal-body .range-box { margin-bottom: 0; }
+.modal-warn { color: var(--warn); font-weight: 600; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+/* Indicador do botão "Aprovar" enquanto a aprovação é gravada (as fontes são lidas por inteiro). */
+.btn-busy { display: inline-flex; align-items: center; gap: 8px; }
+.btn-busy::before {
+  content: ""; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%;
+  border: 2px solid rgb(11 18 32 / 30%); border-top-color: var(--accent-text); animation: spin 0.8s linear infinite;
+}
+
+/* --- Toast: canto inferior direito, acima da timeline e da barra de transporte --- */
+.toast {
+  position: fixed; right: 16px; bottom: calc(var(--timeline-h) + var(--transport-h) + 16px); z-index: 20; max-width: 360px;
+  padding: 8px 12px; border-radius: 8px; background: var(--bg-raised); border: 1px solid var(--border);
+  opacity: 0; transform: translateY(8px); pointer-events: none; visibility: hidden;
+  transition: opacity 180ms ease-out, transform 180ms ease-out, visibility 0s linear 180ms;
+}
+/* Com o painel aberto (ao lado ou sobreposto) o toast recua para não cobrir o botão "Copiar para IA". */
+.shell[data-panel="open"] ~ .toast { right: calc(320px + 16px); }
+.toast.show { opacity: 1; transform: none; visibility: visible; transition: opacity 180ms ease-out, transform 180ms ease-out; }
+
+/* --- Responsivo (design.md, "Responsivo e estados") --- */
+/* A partir de 1280px o modo Fonte ganha a coluna da lista de fontes (240px) à esquerda do palco. */
+@media (min-width: 1280px) {
+  :root[data-mode="source"] .shell {
+    grid-template-columns: 240px minmax(0, 1fr) 320px;
+    grid-template-areas:
+      "topbar topbar topbar"
+      "status status status"
+      "sources stage panel"
+      "timeline timeline timeline";
+  }
+  :root[data-mode="source"] .shell[data-panel="closed"] {
+    grid-template-columns: 240px minmax(0, 1fr);
+    grid-template-areas: "topbar topbar" "status status" "sources stage" "timeline timeline";
+  }
+  :root[data-mode="source"] .zone-sources { display: grid; }
+}
+/* Abaixo de 1280px: o painel vira sobreposição ao abrir, sobre o player; a lista de fontes vira o seletor.
+   A folga de `--transport-h` embaixo deixa a barra de transporte (tempo, velocidade, volume) livre, sem painel por cima. */
+@media (max-width: 1279px) {
+  :root[data-mode="source"] .source-picker { display: block; }
+  .shell, .shell[data-panel="closed"] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "topbar" "status" "stage" "timeline";
+  }
+  .shell[data-panel="open"] .zone-panel {
+    grid-area: stage; justify-self: end; width: 320px; z-index: 6; box-shadow: none; margin-bottom: var(--transport-h);
+  }
+  .tl-hint { display: none; }
+}
+/* Abaixo de 1024px: a timeline mantém a altura mínima e o player encolhe. */
+@media (max-width: 1023px) {
+  .label-full { display: none; }
+  .label-short { display: inline; }
+  .workdir { max-width: 14ch; }
+  .zone-topbar { gap: 8px; padding: 0 8px; }
+  .seg-item span { padding: 0 8px; }
+  /* Com o seletor de plano na barra, o hash curto cede o lugar (o título do seletor e o popup de aprovação o mostram). */
+  .zone-topbar:has(.plan-picker:not([hidden])) .hash { display: none; }
+}
+/* Abaixo de 720px: aviso de tela de computador, a interface segue usável. */
+@media (max-width: 719px) {
+  .narrow-note { display: block; }
+  .hash { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast, .toast.show { transition: none; transform: none; }
+  .modal[open] { animation: none; }
+  .spinner { animation: none; border-top-color: rgb(255 255 255 / 25%); border-right-color: var(--text); }
+  .btn-busy::before { animation: none; border-top-color: rgb(11 18 32 / 30%); border-right-color: var(--accent-text); }
+}

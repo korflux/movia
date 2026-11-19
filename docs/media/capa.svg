@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="MovIA: editor de vídeo que agentes de IA operam pela linha de comando, com revisão humana no navegador.">
+<title>MovIA: editor de vídeo que agentes de IA operam pela linha de comando, com revisão humana no navegador.</title>
+<!-- Capa do README. Mesma linguagem dos cards do perfil korflux (fundo, borda, tipografia e brilho); a linha do tempo
+     à direita repete as faixas da interface de revisão (Texto, V1, A1, A2) com o cursor vermelho. Editada à mão. -->
+<defs>
+<clipPath id="card"><rect x="1" y="1" width="1198" height="418" rx="28"/></clipPath>
+<radialGradient id="glow-a" cx="1" cy="0" r="0.8">
+<stop offset="0" stop-color="#ff6a3d" stop-opacity="0.28"/>
+<stop offset="1" stop-color="#ff6a3d" stop-opacity="0"/>
+</radialGradient>
+<radialGradient id="glow-b" cx="0.62" cy="1" r="0.6">
+<stop offset="0" stop-color="#18c6b4" stop-opacity="0.18"/>
+<stop offset="1" stop-color="#18c6b4" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="frame" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#18c6b4"/>
+<stop offset="0.55" stop-color="#3b2a8f"/>
+<stop offset="1" stop-color="#ff6a3d"/>
+</linearGradient>
+</defs>
+<rect x="1" y="1" width="1198" height="418" rx="28" fill="#0b0c1f" stroke="#2a2a54" stroke-width="2"/>
+<g clip-path="url(#card)">
+<rect width="1200" height="420" fill="url(#glow-a)"/>
+<rect width="1200" height="420" fill="url(#glow-b)"/>
+</g>
+<text x="64" y="92" font-family="ui-monospace,'SFMono-Regular','SF Mono',Consolas,'Liberation Mono',Menlo,monospace" font-size="18" fill="#ff8a63">editor de vídeo para agentes · fair source</text>
+<text x="62" y="178" font-family="'Plus Jakarta Sans','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="88" font-weight="800" letter-spacing="-2" fill="#eff2f1">Mov<tspan fill="#ff6a3d">IA</tspan></text>
+<text x="64" y="232" font-family="'Plus Jakarta Sans','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="24" fill="#c4c4d4">O agente monta pela CLI. Você revisa e aprova</text>
+<text x="64" y="266" font-family="'Plus Jakarta Sans','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="24" fill="#c4c4d4">no navegador. A full sai do plano aprovado.</text>
+<g font-family="ui-monospace,'SFMono-Regular','SF Mono',Consolas,'Liberation Mono',Menlo,monospace" font-size="16" fill="#eff2f1">
+<rect x="64" y="310" width="118" height="38" rx="19" fill="#15172b" stroke="#2a2a54"/>
+<text x="123" y="334.5" text-anchor="middle">Python CLI</text>
+<rect x="194" y="310" width="96" height="38" rx="19" fill="#15172b" stroke="#2a2a54"/>
+<text x="242" y="334.5" text-anchor="middle">FFmpeg</text>
+<rect x="302" y="310" width="138" height="38" rx="19" fill="#15172b" stroke="#2a2a54"/>
+<text x="371" y="334.5" text-anchor="middle">JSON estável</text>
+<rect x="452" y="310" width="132" height="38" rx="19" fill="#15172b" stroke="#2a2a54"/>
+<text x="518" y="334.5" text-anchor="middle">100% local</text>
+</g>
+<!-- Monitor: quadro com o gradiente da demonstração e o letreiro. -->
+<rect x="700" y="62" width="436" height="196" rx="14" fill="url(#frame)"/>
+<rect x="700" y="62" width="436" height="196" rx="14" fill="none" stroke="#2a2a54" stroke-width="2"/>
+<text x="726" y="226" font-family="'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="24" fill="#ffffff" fill-opacity="0.95">Dia 1 · Chegada</text>
+<!-- Linha do tempo: Texto, V1, A1 e A2, com o cursor. -->
+<g>
+<rect x="700" y="280" width="140" height="14" rx="4" fill="#a35bd6"/>
+<rect x="930" y="280" width="120" height="14" rx="4" fill="#a35bd6"/>
+<rect x="700" y="302" width="128" height="16" rx="4" fill="#3a6fd8"/>
+<rect x="832" y="302" width="96" height="16" rx="4" fill="#3a6fd8"/>
+<rect x="932" y="302" width="118" height="16" rx="4" fill="#3a6fd8"/>
+<rect x="1054" y="302" width="82" height="16" rx="4" fill="#3a6fd8"/>
+<rect x="700" y="326" width="436" height="16" rx="4" fill="#2b9f78"/>
+<rect x="832" y="350" width="96" height="14" rx="4" fill="#2b9f78" fill-opacity="0.75"/>
+<rect x="1054" y="350" width="82" height="14" rx="4" fill="#2b9f78" fill-opacity="0.75"/>
+<rect x="880" y="272" width="2" height="100" fill="#ff4d4d"/>
+<path d="M873 266h16l-8 10z" fill="#ff4d4d"/>
+</g>
+</svg>

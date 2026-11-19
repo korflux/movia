@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="pt-BR" data-mode="assembly">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Editor, revisão da montagem</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<!-- Tela de revisão, modos Montagem e Fonte (design.md). Sem script em linha: a CSP só aceita /static/. A ordem
+     do DOM é a ordem de leitura e de Tab do design: barra superior, lista de fontes (só no modo Fonte), transporte
+     (dentro do palco), timeline ou barra de uso, painel do trecho. O CSS posiciona a lista à esquerda e o painel à
+     direita do palco sem alterar essa ordem. -->
+
+<!-- Sprite de ícones local (sem biblioteca): só os controles universais do player e o recolher do painel. -->
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-cut-prev" viewBox="0 0 24 24"><path d="M6 5v14M19 6l-8 6 8 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-cut-next" viewBox="0 0 24 24"><path d="M18 5v14M5 6l8 6-8 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-frame-prev" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-frame-next" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 010 6M18 6.5a8 8 0 010 11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><path d="M3.5 7h11v10h-11zM14.5 10.5l6-3v9l-6-3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+  <symbol id="i-audio" viewBox="0 0 24 24"><path d="M4 12h2M8 8v8M12 5v14M16 8v8M20 12h-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM15 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+</svg>
+
+<div id="app" class="shell" data-panel="open">
+
+  <!-- Barra superior (44px): trabalho, hash do plano, selo de aprovação, modo, resolução, aprovar e recolher do painel. -->
+  <header id="topbar" class="zone zone-topbar">
+    <h1 id="workdir-name" class="workdir">Editor</h1>
+    <!-- Plano exibido por esta página (phase 12): a raiz (plan.json) ou um plano de plans/. Só aparece quando o trabalho tem
+         planos extras; o plano inválido leva "inválido" no próprio texto da opção, não só na cor. -->
+    <div id="plan-picker" class="plan-picker" hidden>
+      <label for="plan-select" class="sr-only">Plano do trabalho</label>
+      <select id="plan-select" class="select" title="Plano exibido nesta página"></select>
+    </div>
+    <span id="plan-hash" class="hash mono" hidden></span>
+    <span id="stale-badge" class="badge badge-warn" title="Versão desatualizada" hidden>Versão desatualizada</span>
+    <!-- Selo da aprovação (T6): "Aprovado às HH:MM", "Aprovação desatualizada" ou "Verificando aprovação…"; some sem aprovação. -->
+    <span id="approval-seal" class="badge" role="status" hidden></span>
+    <div id="mode-group" class="seg" role="radiogroup" aria-label="Modo de revisão">
+      <label class="seg-item"><input type="radio" name="mode" value="assembly" checked><span>Montagem</span></label>
+      <label class="seg-item" title="Conferir cada fonte inteira, com o que a montagem usa e descarta"><input type="radio" name="mode" value="source"><span>Fonte</span></label>
+    </div>
+    <div id="res-group" class="seg" role="radiogroup" aria-label="Resolução do player"></div>
+    <span class="grow"></span>
+    <!-- Único botão primário da tela (T6). Abaixo de 1024px o rótulo curto ocupa o lugar do longo, por CSS. -->
+    <button id="btn-approve" class="btn btn-primary" type="button" aria-haspopup="dialog" aria-controls="approve-dialog" disabled>
+      <span class="label-full">Aprovar esta versão</span><span class="label-short">Aprovar</span>
+    </button>
+    <button id="panel-toggle" class="icon-btn" type="button" aria-controls="panel" aria-expanded="true"
+            aria-label="Painel do trecho (\)" title="Painel do trecho (\)">
+      <svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg>
+    </button>
+  </header>
+
+  <!-- Faixa de estado (32px, só com aviso ou erro) e aviso de tela pequena (só abaixo de 720px, por CSS). -->
+  <div class="zone zone-status">
+    <div id="statusbar" class="statusbar" role="alert" hidden></div>
+    <p class="narrow-note">Esta interface foi feita para tela de computador.</p>
+  </div>
+
+  <!-- Lista de fontes (modo Fonte, a partir de 1280px): uma linha por fonte de vídeo ou áudio do plano. -->
+  <nav id="sources" class="zone zone-sources" aria-label="Fontes do plano">
+    <h2 class="panel-title">Fontes</h2>
+    <ul id="source-list" class="source-list"></ul>
+    <p id="source-list-empty" class="panel-empty source-list-empty" hidden>Este plano não tem fontes de vídeo nem de áudio.</p>
+  </nav>
+
+  <!-- Palco: player (vídeo e quadro de scrub sobrepostos) e barra de transporte colada embaixo. -->
+  <main id="stage" class="zone zone-stage">
+    <!-- Abaixo de 1280px a lista de fontes vira este seletor, acima do player. -->
+    <div class="source-picker">
+      <label for="source-select" class="sr-only">Fonte</label>
+      <select id="source-select" class="select"></select>
+    </div>
+    <div id="player" class="player">
+      <video id="video" playsinline preload="auto"></video>
+      <img id="scrub" class="scrub" alt="Quadro composto na posição do cursor" hidden>
+      <span id="proxy-badge" class="proxy-badge" hidden title="Esta resolução lê a cópia leve (proxy) das fontes">Proxy</span>
+      <div id="player-audio-label" class="audio-label" hidden>
+        <span id="player-audio-name" class="audio-name"></span>
+        <span class="audio-note">Fonte de áudio, sem imagem</span>
+      </div>
+      <div id="spinner" class="spinner" role="status" aria-label="Carregando" hidden></div>
+      <p id="review-status" class="review-status" role="status" aria-live="polite" hidden></p>
+      <!-- Phase 15: aviso persistente enquanto o servidor mede a sonoridade do episódio; o áudio fica mudo até acabar. -->
+      <p id="loudness-notice" class="loudness-notice" role="status" aria-live="polite" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-volume-off"/></svg>
+        <span>Medindo sonoridade. O áudio fica mudo até a medição terminar.</span>
+      </p>
+      <div id="player-error" class="overlay-msg" role="alert" hidden>
+        <p id="player-error-text"></p>
+        <button id="player-retry" class="btn" type="button">Tentar de novo</button>
+      </div>
+      <p id="player-empty" class="overlay-msg empty-state" hidden></p>
+    </div>
+    <div id="transport" class="transport" role="toolbar" aria-label="Controles de reprodução">
+      <button id="btn-cut-prev" class="icon-btn" type="button" aria-label="Corte anterior (↑)" title="Corte anterior (↑)">
+        <svg class="icon" aria-hidden="true"><use href="#i-cut-prev"/></svg>
+      </button>
+      <button id="btn-frame-prev" class="icon-btn" type="button" aria-label="Quadro anterior (←)" title="Quadro anterior (←)">
+        <svg class="icon" aria-hidden="true"><use href="#i-frame-prev"/></svg>
+      </button>
+      <button id="btn-play" class="icon-btn" type="button" aria-label="Reproduzir (Espaço)" title="Reproduzir (Espaço)">
+        <svg class="icon" aria-hidden="true"><use id="play-icon" href="#i-play"/></svg>
+      </button>
+      <button id="btn-frame-next" class="icon-btn" type="button" aria-label="Quadro seguinte (→)" title="Quadro seguinte (→)">
+        <svg class="icon" aria-hidden="true"><use href="#i-frame-next"/></svg>
+      </button>
+      <button id="btn-cut-next" class="icon-btn" type="button" aria-label="Corte seguinte (↓)" title="Corte seguinte (↓)">
+        <svg class="icon" aria-hidden="true"><use href="#i-cut-next"/></svg>
+      </button>
+      <span id="timecode" class="timecode mono" role="timer" aria-label="Posição na montagem">
+        <span id="tc-current">00:00:00:00</span><span class="tc-sep"> / </span><span id="tc-total" class="tc-total">00:00:00:00</span>
+      </span>
+      <button id="btn-play-selection" class="btn" type="button" hidden title="Reproduzir só o trecho selecionado">Reproduzir seleção</button>
+      <span class="grow"></span>
+      <!-- Velocidade da Montagem (Phase 9): três rádios nativos (Tab entra no grupo, setas trocam), a velocidade ativa
+           é o rádio marcado e a tecla V alterna. Os valores repetem `PLAYBACK_SPEEDS` de store.js; no modo Fonte o
+           player desabilita o grupo e mostra 1x. -->
+      <div id="speed-group" class="seg" role="radiogroup" aria-label="Velocidade de reprodução" title="Velocidade de reprodução (V)">
+        <label class="seg-item"><input type="radio" name="speed" value="1" checked><span>1x</span></label>
+        <label class="seg-item"><input type="radio" name="speed" value="1.5"><span>1,5x</span></label>
+        <label class="seg-item"><input type="radio" name="speed" value="2"><span>2x</span></label>
+      </div>
+      <button id="btn-volume" class="icon-btn" type="button" aria-label="Silenciar (M)" title="Silenciar (M)">
+        <svg class="icon" aria-hidden="true"><use id="volume-icon" href="#i-volume"/></svg>
+      </button>
+      <input id="volume" class="range" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+    </div>
+  </main>
+
+  <!-- Timeline em canvas (no modo Fonte, a barra de uso da fonte): o scroller dá a barra de rolagem nativa e o
+       canvas só desenha o que está visível. -->
+  <section id="timeline" class="zone zone-timeline" aria-label="Linha do tempo">
+    <div class="tl-toolbar">
+      <span id="tl-title" class="tl-title">Linha do tempo</span>
+      <span id="tl-hint" class="tl-hint">Clique: mover cursor · Shift+arraste, I e O: selecionar · Alt+clique: bloco</span>
+      <span class="grow"></span>
+      <input id="zoom" class="range" type="range" min="0" max="100" step="1" value="0" aria-label="Zoom da linha do tempo" title="Zoom da linha do tempo (Ctrl+roda)">
+      <button id="zoom-fit" class="btn btn-small" type="button" title="Ajustar a montagem inteira à largura">Ajustar</button>
+    </div>
+    <div id="tl-scroller" class="tl-scroller">
+      <canvas id="tl-canvas" tabindex="0" role="slider" aria-label="Posição na montagem"
+              aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="00:00:00:00"></canvas>
+      <div id="tl-spacer" class="tl-spacer" aria-hidden="true"></div>
+    </div>
+    <div id="tl-tip" class="tl-tip" role="tooltip" hidden></div>
+  </section>
+
+  <!-- Painel do trecho (320px, recolhível): lista o que há na seleção e copia o contexto para a IA. -->
+  <aside id="panel" class="zone zone-panel" aria-label="Trecho">
+    <h2 id="panel-title" class="panel-title">Trecho</h2>
+    <div id="panel-body" class="panel-body"></div>
+    <div class="panel-foot">
+      <div id="manual-copy" class="manual-copy" hidden>
+        <p id="manual-copy-note">Não foi possível usar a área de transferência. Copie o texto abaixo (Ctrl+C).</p>
+        <textarea id="manual-text" readonly rows="7" aria-labelledby="manual-copy-note"></textarea>
+      </div>
+      <button id="btn-copy" class="btn btn-wide" type="button" disabled title="Copiar o trecho para colar no pedido à IA (Ctrl+Shift+C)">Copiar para IA</button>
+    </div>
+  </aside>
+</div>
+
+<!-- Popup de aprovação (T6): `<dialog>` modal nativo (o resto da página fica inerte), com Tab preso e foco devolvido
+     ao botão por `approval.js`. O resumo mostra a versão que a tela exibia ao abrir. -->
+<dialog id="approve-dialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="approve-title" aria-describedby="approve-body" tabindex="-1">
+  <h2 id="approve-title" class="modal-title">Aprovar esta versão?</h2>
+  <div id="approve-body" class="modal-body">
+    <dl class="range-box">
+      <dt>Arquivo</dt><dd id="approve-file" class="mono"></dd>
+      <dt>Plano</dt><dd id="approve-hash" class="mono"></dd>
+      <dt>Duração</dt><dd id="approve-duration" class="mono"></dd>
+    </dl>
+    <p id="approve-proxy" class="modal-warn" hidden>Visualizado com proxy</p>
+    <p>A full será renderizada a partir desta versão.</p>
+  </div>
+  <div class="modal-actions">
+    <button id="approve-cancel" class="btn" type="button">Cancelar</button>
+    <button id="approve-confirm" class="btn btn-primary" type="button">Aprovar</button>
+  </div>
+</dialog>
+
+<!-- Toast: um por vez, anunciado por leitor de tela (role="status"). -->
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>
