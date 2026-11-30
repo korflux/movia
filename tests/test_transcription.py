@@ -143,6 +143,10 @@ class TranscriptionTests(unittest.TestCase):
             transcription = artifact["transcription"]
             self.assertEqual(artifact["schema_version"], 1)
             self.assertEqual(artifact["source"]["id"], "main")
+            # 2.24.0: o artefato diz com que modelo, dispositivo e parâmetros a transcrição foi feita.
+            self.assertEqual(artifact["engine"], {"backend": "faster-whisper", "model": "base", "device": "cpu",
+                                                  "compute_type": "int8", "language_requested": "auto",
+                                                  "word_timestamps": True})
             self.assertEqual(len(artifact["source"]["sha256"]), 64)
             self.assertEqual(transcription["language"], "pt")
             self.assertEqual(transcription["text"], " Olá mundo")
@@ -396,6 +400,14 @@ class TranscriptionTests(unittest.TestCase):
             artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
             self.assertEqual(artifact["source"]["id"], "main")
             self.assertEqual(used_devices, ["cpu"])
+            # A fixture é fala sintetizada em pt-BR (voz Microsoft Maria do Windows, sem dado pessoal, 2026-11-29): três
+            # frases com pausa de 0,7 s antes da última. Antes ela era quase silêncio e o modelo devolvia só " You".
+            transcription = artifact["transcription"]
+            self.assertEqual(transcription["language"], "pt")
+            text = " ".join(segment["text"] for segment in transcription["segments"]).lower()
+            for expected in ("bom dia", "teste de fala", "pausa"):
+                self.assertIn(expected, text)
+            self.assertGreaterEqual(sum(len(segment["words"]) for segment in transcription["segments"]), 12)
 
     def test_a16_auto_device_falls_back_to_cpu_when_cublas_cannot_load(self) -> None:
         """A16: com a GPU enumerada e o cuBLAS não carregável, `auto` resolve para cpu (sonda real)."""

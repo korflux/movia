@@ -149,11 +149,27 @@ def track_in_s(track: Mapping[str, Any], skip_s: float) -> float | None:
     de T (o `in_s` avançado alcança o `out_s`), caso em que ela não contribui com nada.
     """
 
-    in_s = float(track["in_s"])
+    in_s = float(track.get("in_s", 0))
     if bool(track.get("loop", False)):
         return in_s
     in_s += skip_s
-    return in_s if in_s < float(track["out_s"]) - SKIP_TOLERANCE_S else None
+    return in_s if in_s < track_out_s(track) - SKIP_TOLERANCE_S else None
+
+
+def track_out_s(track: Mapping[str, Any]) -> float:
+    """Fim da leitura da fonte por uma faixa de segmento ou por uma trilha de `audio_tracks`.
+
+    A faixa de segmento declara `out_s`. A trilha validada (`validation["audio_tracks"]`) também o traz: `in_s + duração`
+    sem `loop` e a duração da fonte com `loop`. A trilha crua do plano não o tem, e então vale `in_s + duração` (o
+    correto sem `loop`).
+    ponytail: trilha crua com `loop` lê só `in_s + duração` aqui, o que subestima a leitura da repetição; os grafos usam
+    sempre a trilha validada (`ffmpeg_graph._with_audio_tracks`), então só um consumidor que passe o documento cru a
+    `remaining_reads` com janela de tempo veria isso, passar a trilha validada nesse consumidor quando ele existir.
+    """
+
+    if "out_s" in track:
+        return float(track["out_s"])
+    return float(track.get("in_s", 0)) + float(track["end_s"]) - float(track["start_s"])
 
 
 def remaining_reads(
@@ -163,8 +179,9 @@ def remaining_reads(
 ) -> Iterator[tuple[str, float | None, float | None]]:
     """Lê cada leitura de fonte que a timeline faz, na ordem de primeira referência.
 
-    Cada item é `(source_id, in_s, out_s)`: segmento de vídeo, trilha de áudio e camada de vídeo
-    trazem o recorte; camada de imagem traz `None` nos dois (a imagem inteira, sem recorte). Sem
+    Cada item é `(source_id, in_s, out_s)`: segmento de vídeo, faixa de áudio de segmento, trilha de
+    `audio_tracks` (phase 17, depois dos segmentos; o documento traz a trilha validada, com `out_s`) e
+    camada de vídeo trazem o recorte; camada de imagem traz `None` nos dois (a imagem inteira, sem recorte). Sem
     `window` ativa são todas as leituras do plano. Com ela (render ao vivo), só as que alimentam
     `[window.start_s, window.end_s)`: itens fora do intervalo saem e os que contêm T entram do `in_s`
     avançado (`TimeWindow.skip`), exatamente como o grafo os recorta. A janela exige
@@ -175,6 +192,8 @@ def remaining_reads(
         for segment in document["segments"]:
             for item in (segment["video"], *segment["audio"]["tracks"]):
                 yield str(item["source_id"]), float(item["in_s"]), float(item["out_s"])
+        for track in document.get("audio_tracks", ()):
+            yield str(track["source_id"]), float(track.get("in_s", 0)), track_out_s(track)
         for layer in document["layers"]:
             if layer["type"] == "video":
                 yield str(layer["source_id"]), float(layer["in_s"]), float(layer["out_s"])
@@ -201,6 +220,19 @@ def remaining_reads(
                     if window.end_s is not None and not bool(track.get("loop", False)):
                         track_end = min(track_end, float(track["in_s"]) + window.end_s - float(timeline["audio_start_s"]))
                     yield str(track["source_id"]), in_s, track_end
+    for track in document.get("audio_tracks", ()):
+        # Trilha com posição própria (phase 17): o mesmo recorte de uma faixa de segmento, com a janela de áudio da
+        # própria trilha (`start_s` a `end_s` na timeline).
+        track_skip = window.skip(float(track["start_s"]), float(track["end_s"]))
+        if track_skip is None:
+            continue
+        in_s = track_in_s(track, track_skip)
+        if in_s is None:
+            continue
+        track_end = track_out_s(track)
+        if window.end_s is not None and not bool(track.get("loop", False)):
+            track_end = min(track_end, float(track.get("in_s", 0)) + window.end_s - float(track["start_s"]))
+        yield str(track["source_id"]), in_s, track_end
     for layer in document["layers"]:
         if layer["type"] not in {"video", "image"}:
             continue
@@ -400,6 +432,8 @@ def _preserve_live_first_reads(
         consider(str(video["source_id"]), float(timeline["start_s"]), float(timeline["end_s"]), float(video["in_s"]))
         for track in segment["audio"]["tracks"]:
             consider(str(track["source_id"]), float(timeline["audio_start_s"]), float(timeline["audio_end_s"]), float(track["in_s"]), track)
+    for track in document.get("audio_tracks", ()):
+        consider(str(track["source_id"]), float(track["start_s"]), float(track["end_s"]), float(track.get("in_s", 0)), track)
     for layer in document["layers"]:
         if layer["type"] == "video":
             consider(str(layer["source_id"]), float(layer["start_s"]), float(layer["end_s"]), float(layer["in_s"]))

@@ -7,12 +7,24 @@ import json
 import re
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from editor import media
 from editor.capabilities import collect_capabilities
 from editor.cli import build_parser
+from editor.contracts import CliError
+from editor.normalize import DERIVED_DIRECTORY, RECIPE_SUFFIX
+from editor.plan import filters as plan_filters
 from editor.plan import schema as plan_schema
-from editor.plan.validation import _validate_layers_structure, _validate_profile, _validate_reframe
+from editor.plan.validation import (
+    _validate_audio_processing,
+    _validate_audio_tracks,
+    _validate_cuts_structure,
+    _validate_layers_structure,
+    _validate_profile,
+    _validate_reframe,
+    _validate_segment_structure,
+)
 from editor.render import live
 from editor.ui import instance as ui_instance
 from editor.ui import limits as ui_limits
@@ -27,6 +39,14 @@ SOURCE_PREPARATION_PATH = (
     PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "source-preparation.md"
 )
 UI_STATIC_PATH = PROJECT_ROOT / "src" / "editor" / "ui" / "static"
+# Referências por tópico que o núcleo do SKILL.md manda ler sob demanda (2.18.0): o texto que antes ficava no SKILL.md.
+# Os testes de conteúdo leem o núcleo e essas referências juntos (`cls.skill`), na ordem abaixo; o núcleo é conferido à
+# parte (`cls.skill_core`), pelo tamanho e pelos links a cada referência.
+TOPIC_REFERENCE_PATHS = tuple(
+    PROJECT_ROOT / "skills" / "vibe-editor" / "references" / name
+    for name in ("plano-recursos.md", "analise-fala.md", "revisao.md", "entrega.md")
+)
+SKILL_CORE_MAX_BYTES = 32 * 1024
 
 # Frases que a sombra e o contorno do texto (A12, phase 5) tornaram falsas.
 STALE_NO_SHADOW_CLAIMS = (
@@ -90,7 +110,8 @@ class VibeEditorSkillTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         """Carrega os documentos uma vez para manter os testes focados no contrato publicado."""
 
-        cls.skill = read_skill_document(SKILL_PATH)
+        cls.skill_core = read_skill_document(SKILL_PATH)
+        cls.skill = "\n".join([cls.skill_core, *(read_skill_document(path) for path in TOPIC_REFERENCE_PATHS)])
         cls.youtube_reference = read_skill_document(YOUTUBE_REFERENCE_PATH)
         cls.source_preparation = read_skill_document(SOURCE_PREPARATION_PATH)
 
@@ -104,6 +125,30 @@ class VibeEditorSkillTests(unittest.TestCase):
             self.assertIn(f"`{name}`", self.skill)
         self.assertIn("`nul.mp4`", self.skill)
         self.assertIn("`PLAN_INVALID`", self.skill)
+
+    def test_phase_21_skill_teaches_color_luts_look_hdr_and_the_v3_approval_from_the_constants(self) -> None:
+        """Phase 21: a skill ensina `input_lut`, `look`, a faixa cheia, o aviso HDR, a aprovação v3 e o aviso da fração, com os limites das constantes."""
+
+        skill = " ".join(self.skill.split())
+        for marker in (
+            "sources[].input_lut", "segments[].video.look", "`intensity`", "HDR_NOT_TONEMAPPED", "`color_range`",
+            "`yuvj420p`", "schema_version 3", "`fonts`", "`luts`", "`LUT_1D_SIZE`", "`PLAN_INVALID`",
+            "Nunca suponha pelo metadado",
+        ):
+            self.assertIn(marker, skill)
+        low, high = plan_schema.CUBE_SIZE_RANGE
+        self.assertIn(f"`LUT_3D_SIZE` de {low} a {high}", skill)
+        self.assertIn(f"até {plan_schema.CUBE_MAX_BYTES // 1024**2} MiB", skill)
+        self.assertIn(f"extensão `{plan_schema.CUBE_EXTENSION}`", skill)
+        self.assertIn(f"padrão {plan_schema.LOOK_DEFAULTS['intensity']:g}", skill)
+        minimum, maximum = plan_schema.LOOK_RANGES["intensity"]
+        self.assertIn(f"de {minimum:g} a {maximum:g}", skill)
+        # O texto do aviso é o da página: skill e `index.html` não podem divergir.
+        notice = "Cor aproximada nesta resolução; use Full para conferir a LUT."
+        self.assertIn(notice, skill)
+        self.assertIn(notice, (UI_STATIC_PATH / "index.html").read_text(encoding="utf-8"))
+        for reference in (self.source_preparation, self.youtube_reference):
+            self.assertIn("HDR_NOT_TONEMAPPED", reference)
 
     def test_a14_documents_teach_cuts_suggest_and_keep_speech_cuts_as_candidates(self) -> None:
         """A14: a skill e a referência do YouTube ensinam `cuts suggest` com todos os parâmetros de `capabilities`, sem dizer que o corte tira hesitação (o backlog privado é conferido em `tests/test_private_docs.py`)."""
@@ -165,9 +210,12 @@ class VibeEditorSkillTests(unittest.TestCase):
             "safe area",
             "fonte real",
             "plan validate",
-            "render preview",
+            "extract frames --workdir \"<workdir>\" --timeline",
         ):
             self.assertIn(marker, gate)
+        # A auditoria não exporta preview: os quadros saem da montagem (`--timeline`), nunca de `preview.mp4`.
+        self.assertNotIn("editor render preview", gate)
+        self.assertNotIn("preview.mp4\" --timestamps", gate)
 
     def test_skill_requires_human_decisions_and_rejects_automation(self) -> None:
         """Confirma registro de tradução, exclusões e falas removidas sem decisão automática."""
@@ -322,7 +370,7 @@ class VibeEditorSkillTests(unittest.TestCase):
         self.assertEqual([item["zoom"] for item in keyframes], [1.0, 1.5, 1.5])
 
     def test_documents_drop_the_claim_that_text_has_no_shadow_or_outline(self) -> None:
-        """A12 tornou falsas as frases que diziam que o texto não tem sombra nem contorno; a caixa de fundo segue ausente."""
+        """A12 tornou falsas as frases que diziam que o texto não tem sombra nem contorno; os dois documentos seguem citando a caixa de fundo."""
 
         for name, document in (
             ("SKILL.md", self.skill),
@@ -331,7 +379,7 @@ class VibeEditorSkillTests(unittest.TestCase):
             flat = " ".join(document.split())
             for stale in STALE_NO_SHADOW_CLAIMS:
                 self.assertNotIn(stale, flat, f"{name}: {stale}")
-        # A limitação que continua valendo: não existe caixa de fundo no texto.
+        # Os dois documentos citam a caixa de fundo (a skill a ensina como `box` desde a phase 20).
         for name, document in (("SKILL.md", self.skill), ("youtube-editing.md", self.youtube_reference)):
             self.assertIn("caixa de fundo", " ".join(document.split()), name)
 
@@ -402,6 +450,145 @@ class VibeEditorSkillTests(unittest.TestCase):
         self.assertTrue(plan_schema.GRAIN_MIN <= profile["grain"] <= plan_schema.GRAIN_MAX)
         self.assertTrue(plan_schema.VIGNETTE_MIN <= profile["vignette"] <= plan_schema.VIGNETTE_MAX)
 
+    def test_a16_skill_teaches_audio_tracks_with_fields_limits_and_roles_from_the_schema_and_capabilities(self) -> None:
+        """A16: a skill descreve `audio_tracks` com os campos, roles, tetos e faixa de ganho que o schema e `capabilities` publicam."""
+
+        skill = " ".join(self.skill.split())
+        tracks = collect_capabilities(PROJECT_ROOT)["plan"]["audio_tracks"]
+        for field in plan_schema.AUDIO_TRACK_FIELDS | plan_schema.GAIN_POINT_FIELDS:
+            self.assertIn(f"`{field}`", skill, field)
+        for role in plan_schema.AUDIO_TRACK_ROLES:
+            self.assertIn(f"`{role}`", skill, role)
+        self.assertEqual(tracks["roles"], list(plan_schema.AUDIO_TRACK_ROLES))
+        for marker in (
+            f"até {plan_schema.MAX_AUDIO_TRACKS} trilhas por plano",
+            f"até {plan_schema.MAX_AUDIO_TRACK_GAIN_POINTS} pontos de ganho por trilha",
+            f"`gain_db` de {plan_schema.AUDIO_TRACK_GAIN_MIN_DB:g} a +{plan_schema.AUDIO_TRACK_GAIN_MAX_DB:g} dB",
+            "inclusive sob um segmento `mute`",
+            "antes da normalização e do limiter",
+            "use `audio_processing.ducking`",
+            "exige nova aprovação antes da full",
+        ):
+            self.assertIn(marker, skill)
+
+    def test_a16_skill_audio_tracks_example_is_accepted_by_the_plan_validator(self) -> None:
+        """O JSON de `audio_tracks` mostrado na skill passa pela mesma validação do `plan validate`, e `ducking: true` é recusado."""
+
+        example = json.loads(
+            next(
+                block
+                for block in re.findall(r"```json\n(.*?)```", self.skill, flags=re.DOTALL)
+                if '"audio_tracks"' in block
+            )
+        )
+        source_map = {"musica-01": {"metadata": SimpleNamespace(audio_codec="mp3", duration_seconds=60.0)}}
+        validated = _validate_audio_tracks(example["audio_tracks"], source_map, 10.0)
+        self.assertEqual([(item["role"], item["start_s"], item["end_s"]) for item in validated], [("music", 2.0, 8.0)])
+        with self.assertRaises(CliError):
+            _validate_audio_processing({"ducking": True})
+
+    def test_a19_skill_teaches_ducking_with_fields_ranges_defaults_analysis_and_errors_from_the_schema_and_capabilities(self) -> None:
+        """A19: a skill diz quando ligar o ducking, o objeto, as faixas e padrões, quem é voz e música, a análise exigida e os erros, conforme o schema e `capabilities`."""
+
+        skill = " ".join(self.skill.split())
+        ducking = collect_capabilities(PROJECT_ROOT)["plan"]["audio_processing"]["ducking"]
+        for field in plan_schema.DUCKING_FIELDS:
+            self.assertIn(f"`{field}`", skill, field)
+        for field, (low, high) in plan_schema.DUCKING_RANGES.items():
+            self.assertEqual(ducking["ranges"][field], [low, high])
+        for marker in (
+            "de -40 a 0 dB (padrão -12)",
+            "de 0,01 a 2 s (padrão 0,1)",
+            "de 0,05 a 5 s (padrão 0,6)",
+            "`{}` liga com os padrões",
+            "Só as trilhas `role: music` são reduzidas",
+            "rode `analyze audio` em cada fonte de voz ANTES de `render preview`",
+            "`ANALYSIS_REQUIRED`",
+            "`ANALYSIS_STALE`",
+            "`ANALYSIS_INVALID`",
+            "Mudar qualquer campo do ducking muda o hash e exige nova aprovação antes da full",
+        ):
+            self.assertIn(marker, skill)
+        for code in ducking["errors"]:
+            self.assertIn(f"`{code}`", skill, code)
+        self.assertEqual(ducking["defaults"], {"reduction_db": -12.0, "attack_s": 0.1, "release_s": 0.6})
+
+    def test_a19_skill_ducking_example_is_accepted_by_the_plan_validator(self) -> None:
+        """O JSON de `ducking` mostrado na skill passa por `_validate_audio_processing`, com os campos como o plano os grava."""
+
+        example = json.loads(
+            next(
+                block
+                for block in re.findall(r"```json\n(.*?)```", self.skill, flags=re.DOTALL)
+                if '"ducking"' in block
+            )
+        )
+        validated = _validate_audio_processing(example["audio_processing"])
+        self.assertEqual(validated["ducking"], {"reduction_db": -14.0, "attack_s": 0.15, "release_s": 0.8})
+        self.assertEqual(_validate_audio_processing({"ducking": {}})["ducking"], plan_schema.DUCKING_DEFAULTS)
+
+    def test_a16_skill_teaches_the_tracks_section_of_the_copy_for_ai_text(self) -> None:
+        """A16: a skill diz quando a seção `Trilhas:` existe e o que ela traz, com o mesmo título que o servidor escreve."""
+
+        skill = " ".join(self.skill.split())
+        self.assertIn("a seção `Trilhas:` (só quando o plano declara `audio_tracks`", skill)
+        self.assertIn("`em loop`", skill)
+        self.assertIn("- nenhum", skill)
+
+    def test_a20_skill_teaches_cut_crossfade_with_default_curve_and_duration_from_the_capabilities(self) -> None:
+        """A20: a skill diz quando ligar `cuts[].crossfade`, o padrão, a duração, a curva, a nova aprovação e o crossfade entre trilhas, conforme `capabilities`."""
+
+        skill = " ".join(self.skill.split())
+        crossfade = collect_capabilities(PROJECT_ROOT)["plan"]["cuts"]["crossfade"]
+        self.assertIn("crossfade", plan_schema.CUT_FIELDS)
+        self.assertIs(crossfade["default"], False)
+        self.assertEqual(crossfade["applies_to"], ["j", "l"])
+        self.assertEqual(crossfade["duration"], "cut_duration_s")
+        self.assertEqual(crossfade["curve"], "equal_power")
+        for marker in (
+            "`cuts[].crossfade`",
+            "opcional e desligado por padrão",
+            "corte J ou L",
+            "sem buraco",
+            "soma em nível cheio",
+            "A duração é a `duration_s` do corte",
+            "equal-power",
+            "fixa",
+            "Mudar `crossfade` muda o hash e exige nova aprovação antes da full",
+            "`fade_out_s` e `fade_in_s` sobrepostos",
+        ):
+            self.assertIn(marker, skill)
+
+    def test_a20_skill_cut_crossfade_example_is_accepted_by_the_plan_validator(self) -> None:
+        """O JSON de `cuts` com `crossfade` mostrado na skill passa pela validação do plano, e valor não booleano segue recusado."""
+
+        example = json.loads(
+            next(
+                block
+                for block in re.findall(r"```json\n(.*?)```", self.skill, flags=re.DOTALL)
+                if '"crossfade"' in block
+            )
+        )
+        cuts = _validate_cuts_structure(example["cuts"])
+        self.assertEqual([(cut["type"], cut.get("crossfade")) for cut in cuts], [("j", True)])
+        with self.assertRaises(CliError):
+            _validate_cuts_structure([{**example["cuts"][0], "crossfade": "sim"}])
+
+    def test_a20_skill_describes_the_timeline_of_tracks_and_crossfade_the_reviewer_sees(self) -> None:
+        """A20: a skill descreve o que a timeline mostra das trilhas e do crossfade, e não diz mais que ela não desenha as trilhas."""
+
+        skill = " ".join(self.skill.split())
+        for marker in (
+            "uma faixa por papel (Voz, Música e Efeitos)",
+            "rampas de fade",
+            "linha de ganho",
+            "valor em dB",
+            "duas rampas cruzadas sobre a hachura",
+            "seção \"Trilhas\" do painel \"Trecho\"",
+        ):
+            self.assertIn(marker, skill)
+        self.assertNotIn("ainda não as desenha", skill)
+
     def test_skill_shadow_and_outline_example_is_accepted_by_the_plan_validator(self) -> None:
         """O JSON de `shadow` e `outline` mostrado na skill passa pela mesma validação do `plan validate`."""
 
@@ -444,7 +631,7 @@ class VibeEditorSkillTests(unittest.TestCase):
             "4:2:2",
             "12 bits",
             "Sem bruto real de câmera",
-            "ponytail: fonte HDR",
+            "hdr_tonemap",
         ):
             self.assertIn(marker, preparation)
         self.assertIn("sem conversão", skill)
@@ -525,7 +712,10 @@ class VibeEditorSkillTests(unittest.TestCase):
             "`approve` não exige `preview.mp4`",
             "Preview como exportação opcional",
             "não afeta a aprovação",
-            "só leitura",
+            # Até a 2.19.0 a interface era "só leitura"; desde a 2.20.0 (P7) o usuário corrige o texto de uma legenda nela, e
+            # a skill manda o agente reler o plano antes de editar.
+            "corrigir o texto de uma legenda",
+            "releia o `plan.json` antes de cada edição",
             "o agente não escolhe a aprovação por ele",
             "nunca aprova no lugar dele",
         ):
@@ -603,7 +793,9 @@ class VibeEditorSkillTests(unittest.TestCase):
 
         skill = " ".join(self.skill.split())
         start = skill.index("#### Vários planos no mesmo trabalho (`--plan`)")
-        end = skill.index("### 6. Abrir a interface de revisão e colher o feedback")
+        # A seção vai até o próximo título (desde a 2.18.0 ela mora em `references/plano-recursos.md`).
+        end = min(index for index in (skill.find(f" {mark} ", start + 10) for mark in ("#", "##", "###", "####"))
+                  if index > 0)
         section = skill[start:end]
         # Todo comando citado como aceitando `--plan` o aceita no parser real, e nenhum outro (a interface fica de fora).
         parser = build_parser()
@@ -689,10 +881,16 @@ class VibeEditorSkillTests(unittest.TestCase):
         gate = skill.index("### 7. Auditar a versão antes de pedir aprovação")
         approval = skill.index("### 8. Registrar a aprovação e gerar a full")
         delivery = skill.index("### 9. Entregar o resultado")
-        # `ui clean` fica na seção da revisão, depois de `ui stop` e antes da exportação opcional da preview.
-        self.assertLess(stop, clean_start)
+        # `ui clean` fica na referência da revisão (`references/revisao.md`, 2.18.0), antes da exportação opcional da
+        # preview, e a seção 6 do núcleo, depois de `ui stop`, leva até ela e cita a limpeza.
+        core = " ".join(self.skill_core.split())
+        core_review = core[core.index("### 6. Abrir a interface de revisão e colher o feedback"):
+                           core.index("### 7. Auditar a versão antes de pedir aprovação")]
+        self.assertIn("references/revisao.md", core_review)
+        self.assertIn("`ui clean`", core_review)
+        self.assertLess(review, stop)
         self.assertLess(clean_start, preview_start)
-        self.assertLess(preview_start, gate)
+        self.assertLess(gate, clean_start)
         clean = skill[clean_start:preview_start]
         for marker in (
             "O cache sobrevive ao `ui stop` de propósito",
@@ -776,6 +974,79 @@ class VibeEditorSkillTests(unittest.TestCase):
             flat = " ".join(document.split())
             for stale in STALE_PHASE_9_CACHE_CLAIMS:
                 self.assertNotIn(stale, flat, f"{name}: {stale}")
+
+
+    def test_skill_teaches_derived_files_outside_the_contract_with_recipe_and_review(self) -> None:
+        """Nível 1: o que o plano não cobre vira derivado do agente em sources/derived, com receita, revisão e aprovação."""
+
+        start = self.skill.index("#### Fora do contrato: derivados feitos pelo agente")
+        section = " ".join(self.skill[start:self.skill.index("#### Filtro FFmpeg livre", start)].split())
+        for marker in (
+            "sources\\derived\\", ".recipe.json", "`argv`", "SHA-256", "ffmpeg -version",
+            "nunca sobrescreva nem altere um original", "nunca montando uma linha de shell",
+            "vidstabdetect", "tonemap", "source normalize", "aprovação liga o hash",
+        ):
+            self.assertIn(marker, section)
+        limits = " ".join(self.skill[:self.skill.index("## Primeira execução")].split())
+        self.assertIn("sem bloquear o trabalho à espera de aceite", limits)
+        self.assertNotIn("Não use campos fora do contrato", self.skill)
+
+    def test_skill_teaches_source_normalize_checked_against_the_cli_and_the_module(self) -> None:
+        """Nível 2: o comando, as opções e a pasta de saída da skill são os da CLI e de `normalize.py`."""
+
+        flat = " ".join(self.skill.split())
+        for marker in ("source normalize --workdir", "--input", "--audio-stream", "`rotation`", "SOURCE_VFR",
+                       f"{RECIPE_SUFFIX}", "HEVC Main 10", "ProRes 4444", "CRF 12"):
+            self.assertIn(marker, flat)
+        self.assertIn(str(DERIVED_DIRECTORY).replace("/", "\\"), self.skill)
+        parser = build_parser()
+        args = parser.parse_args(["source", "normalize", "--input", "x.mkv", "--audio-stream", "1"])
+        self.assertEqual((args.source_command, args.audio_stream), ("normalize", 1))
+        self.assertIn("source normalize", " ".join(self.source_preparation.split()))
+        self.assertIn("64 GiB e 4 horas", self.source_preparation)
+        self.assertEqual(media.MAX_SOURCE_SIZE_BYTES, 64 * 1024**3)
+        self.assertEqual(media.MAX_SOURCE_DURATION_SECONDS, 4 * 3600)
+
+    def test_skill_teaches_the_free_filter_and_its_example_passes_the_validator(self) -> None:
+        """Nível 3: os quatro campos, o teto e as recusas vêm de `plan/filters.py`, e o exemplo da skill é aceito."""
+
+        start = self.skill.index("#### Filtro FFmpeg livre (`filter`)")
+        section = self.skill[start:self.skill.index("\n#", start + 10)]
+        for field in ("segments[].video.filter", "segments[].audio.filter", "profile.filter", "audio_processing.filter"):
+            self.assertIn(field, section)
+        self.assertIn(f"{plan_filters.FILTER_MAX_CHARS:,}".replace(",", "."), section)
+        for name in ("lut3d", "subtitles", "sendcmd", "setpts", "atempo", "zoompan"):
+            self.assertIn(name, section)
+            self.assertIn(name, plan_filters.BLOCKED_FILTERS)
+        self.assertIn("operations.plan_filter", section)
+        example = next(block for block in re.findall(r"```json\n(.*?)```", section, flags=re.DOTALL) if '"filter"' in block)
+        _validate_segment_structure([json.loads(example)])
+
+
+    def test_core_is_small_links_every_topic_reference_and_keeps_the_safety_rules(self) -> None:
+        """2.18.0: o núcleo do SKILL.md fica abaixo de 32 KB, manda ler cada referência por tópico e guarda as regras
+        que valem em toda edição (aprovação humana, gate, encerramento da interface, originais e serviços externos)."""
+
+        self.assertLess(len(self.skill_core.encode("utf-8")), SKILL_CORE_MAX_BYTES)
+        for path in TOPIC_REFERENCE_PATHS:
+            self.assertIn(f"references/{path.name}", self.skill_core, path.name)
+            self.assertTrue(path.read_text(encoding="utf-8").startswith("# "), path.name)
+        core = " ".join(self.skill_core.split())
+        for rule in (
+            "o agente nunca aprova no lugar dele",
+            "Ainda não peça aprovação",
+            "nunca por encerramento de árvore de processos",
+            "Os originais nunca são alterados",
+            "Não envie vídeos, áudios, transcrições, frames ou planos para serviços externos",
+            "#### Fora do contrato: derivados feitos pelo agente",
+            "### 7. Auditar a versão antes de pedir aprovação",
+            "### 8. Registrar a aprovação e gerar a full",
+        ):
+            self.assertIn(rule, core)
+        # O padrão de qualidade (seções 2 e 3 do `youtube-editing.md`) é leitura obrigatória; o resto, por etapa.
+        self.assertIn("Leia sempre a introdução e as seções 2 (padrão de qualidade) e 3 (estilo)", core)
+        for section in ("## 2. Padrão de qualidade", "## 3. Estilo: decisões do briefing", "### 1.4 Montar o plano"):
+            self.assertIn(section, self.youtube_reference)
 
 
 if __name__ == "__main__":

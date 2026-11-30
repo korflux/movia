@@ -207,6 +207,23 @@ SOURCE_ID_MAX_CHARS = 64
 # `PLAN_NAME_INVALID`, como qualquer outro inválido. Na entrada só valem os tetos gerais (`QUERY_MAX_BYTES`, `BODY_MAX_BYTES`).
 BODY_MAX_BYTES = 1024
 BODY_DRAIN_MAX_BYTES = 64 * 1024
+# Lista de pedidos da revisão (P3, P5 e P6, `POST /api/requests/text`): o único corpo maior que `BODY_MAX_BYTES`. O teto
+# cobre `REQUESTS_MAX_ITEMS` pedidos com a nota cheia escapada em JSON (até 6 bytes por caractere fora do ASCII).
+REQUESTS_MAX_ITEMS = 50
+REQUEST_NOTE_MAX_CHARS = 300
+REQUESTS_BODY_MAX_BYTES = 128 * 1024
+# Visão geral da fonte no modo Fonte (P2, S2; `ui/overview.py`): tira de quadros e picos do áudio, um FFmpeg por vez no
+# servidor, fora das vagas por sessão, com prazo próprio.
+STRIP_TILES = 40
+STRIP_TILE_HEIGHT = 54
+STRIP_TILE_MAX_WIDTH = 160
+PEAK_BUCKETS = 600
+PEAK_SAMPLE_RATE = 2000
+OVERVIEW_STRIP_TIMEOUT_S = 120.0
+OVERVIEW_PEAKS_TIMEOUT_S = 300.0
+CAPTION_BODY_MAX_BYTES = 4 * 1024
+"""Teto do corpo de `POST /api/captions/text` (P7): 200 caracteres de legenda escapados em JSON (até 12 bytes por caractere
+fora do plano básico) mais o hash e o nome do plano."""
 """Corpo recusado é lido (até este teto) antes da resposta, para o fechamento da conexão não virar RST."""
 
 DECIMAL_PATTERN = re.compile(r"^[0-9]{1,16}(\.[0-9]{1,12})?$")

@@ -6,7 +6,7 @@ import json
 import math
 import os
 from fractions import Fraction
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +16,11 @@ from .integrity.hashes import sha256_file as _sha256_file
 from .workdir import resolve_source_path
 
 
-MAX_SOURCE_SIZE_BYTES = 4 * 1024**3
-MAX_SOURCE_DURATION_SECONDS = 3_600
+# Tetos de ingestão das fontes audiovisuais (decisão 4 do plano aprovado em 2026-11-28): 64 GiB e 4 h cobrem
+# gravações longas de tela e de podcast em alta taxa; acima disso a fonte é recusada antes de qualquer decode.
+# A duração máxima também é o teto da timeline (`plan/validation.MAX_TIMELINE_DURATION_SECONDS`).
+MAX_SOURCE_SIZE_BYTES = 64 * 1024**3
+MAX_SOURCE_DURATION_SECONDS = 14_400
 MAX_IMAGE_SIZE_BYTES = 100 * 1024**2
 MAX_IMAGE_DIMENSION = 8_192
 # Teto por lado do vídeo de uma fonte audiovisual (largura e altura, em qualquer orientação). Cobre o 8K
@@ -43,12 +46,31 @@ SOURCE_AUDIO_CODECS = {
 # Codecs de vídeo das fontes audiovisuais. `h264` não tem restrição de perfil nem de formato de pixel
 # (contrato anterior à T8 da phase 5); `hevc` só aceita o que `HEVC_PROFILES` e `HEVC_PIXEL_FORMATS`
 # listam, o que deixa 4:2:2, 4:4:4, 12 bits e as extensões de alcance (rext) fora.
-# ponytail: fonte HDR (HLG ou PQ, primárias BT.2020) é convertida para 8 bits SDR sem tone mapping e
-# aparece lavada; adicionar tone mapping (`zscale`/`tonemap`) quando uma fonte HDR real precisar sair
-# fiel, e até lá a skill manda avisar o usuário.
+# Fonte HDR (HLG ou PQ, primárias BT.2020) é detectada aqui (`hdr`) e recebe tone mapping no grafo desde a 2.17.0
+# (`render/ffmpeg_graph._tonemap_filters`, `profile.hdr_tonemap`); sem ele, `plan/validation.hdr_warnings` avisa.
 SOURCE_VIDEO_CODECS = ("h264", "hevc")
 HEVC_PROFILES = ("Main", "Main 10")
-HEVC_PIXEL_FORMATS = ("yuv420p", "yuv420p10le")
+# `yuvj420p` é o `yuv420p` de faixa cheia (câmeras que gravam HEVC Main em `pc`): aceito como as demais, e o grafo o
+# leva à faixa de TV na saída (phase 21, `render/ffmpeg_graph.py`).
+HEVC_PIXEL_FORMATS = ("yuv420p", "yuv420p10le", "yuvj420p")
+# Cor da fonte (phase 21). O FFprobe usa "unknown" ou omite o campo quando o arquivo não marca a cor; aqui isso vira
+# `None` e o grafo trata a fonte sem marcação como BT.709. HDR é a transferência PQ (`smpte2084`) ou HLG
+# (`arib-std-b67`), as primárias BT.2020 ou side data de HDR (mastering display, content light level) e Dolby Vision.
+HDR_COLOR_TRANSFERS = ("smpte2084", "arib-std-b67")
+HDR_COLOR_PRIMARIES = ("bt2020",)
+HDR_SIDE_DATA_TYPES = ("mastering display metadata", "content light level metadata")
+DOLBY_VISION_SIDE_DATA_PREFIX = "dovi"
+FULL_RANGE = "pc"
+LIMITED_RANGE = "tv"
+# Vídeo com transparência (MEDIA-02): ProRes 4444 ou 4444 XQ com canal alfa, em `.mov`, aceito só quando quem
+# inspeciona pede (`allow_alpha_layer`). O plano o libera nas fontes `kind: "video"` e depois o restringe à camada
+# `type: "video"` (nunca vídeo-base de segmento): é o formato dos gráficos animados (lower thirds, vinhetas,
+# transições) renderizados fora do editor. O grafo da camada já converte para `rgba` antes de escalar e sobrepor,
+# então o alfa chega ao `overlay`; o resto da saída continua `yuv420p` de 8 bits.
+ALPHA_LAYER_VIDEO_CODECS = ("prores",)
+ALPHA_LAYER_PRORES_PROFILES = ("4444", "4444 XQ")
+ALPHA_LAYER_PIXEL_FORMATS = ("yuva444p10le", "yuva444p12le")
+ALPHA_LAYER_EXTENSIONS = (".mov",)
 # Toda saída renderizada, proxy e PNG de frame é de 8 bits `yuv420p`/`rgb24`, qualquer que seja a fonte.
 OUTPUT_PIXEL_FORMAT = "yuv420p"
 # Streams que a validação ignora quando não são o de vídeo ou o de áudio selecionado: trilhas de dados
@@ -57,11 +79,15 @@ OUTPUT_PIXEL_FORMAT = "yuv420p"
 IGNORED_STREAM_CODEC_TYPES = ("data",)
 ATTACHED_PICTURE_DISPOSITION = "attached_pic"
 IGNORED_STREAM_DISPOSITIONS = (ATTACHED_PICTURE_DISPOSITION,)
+# Demuxers aceitos e codec exigido por extensão de imagem. O FFprobe sonda a mesma imagem pelo demuxer próprio
+# (`*_pipe`) ou pelo genérico `image2` conforme o arquivo (JPEG/JFIF comum, como as fotos do WhatsApp, sai como
+# `image2`); o codec do stream é o que prende o conteúdo à extensão.
+IMAGE_DEMUXERS_GENERIC = ("image2",)
 IMAGE_FORMATS = {
-    ".png": ("png_pipe", "png"),
-    ".jpg": ("jpeg_pipe", "mjpeg"),
-    ".jpeg": ("jpeg_pipe", "mjpeg"),
-    ".webp": ("webp_pipe", "webp"),
+    ".png": (("png_pipe", *IMAGE_DEMUXERS_GENERIC), "png"),
+    ".jpg": (("jpeg_pipe", *IMAGE_DEMUXERS_GENERIC), "mjpeg"),
+    ".jpeg": (("jpeg_pipe", *IMAGE_DEMUXERS_GENERIC), "mjpeg"),
+    ".webp": (("webp_pipe", *IMAGE_DEMUXERS_GENERIC), "webp"),
 }
 
 
@@ -82,6 +108,25 @@ class MediaMetadata:
     video_frame_rate: float | None = None
     video_frame_rate_ratio: Fraction | None = None
     video_frame_rate_invalid: bool = False
+    # Verdadeiro só para ProRes 4444 com alfa aceito por `allow_alpha_layer` (MEDIA-02).
+    video_alpha: bool = False
+    # Cor do vídeo marcada no arquivo (phase 21); `None` quando o arquivo não a marca. `color_range` já resolve
+    # `yuvj*` para `pc`. `hdr` e `dolby_vision` vêm de `_video_color` e, para HEVC sem transferência nem primárias marcadas, da leitura do
+    # primeiro quadro (`_with_frame_hdr`).
+    color_space: str | None = None
+    color_transfer: str | None = None
+    color_primaries: str | None = None
+    color_range: str | None = None
+    hdr: bool = False
+    dolby_vision: bool = False
+    # Rotação de exibição gravada no arquivo (matriz de exibição ou tag `rotate`), em graus anti-horários de 0 a 359.
+    # Informativa: o decode do FFmpeg já gira os quadros (autorotate, também com `-hwaccel cuda`), e `video_width` e
+    # `video_height` acima são as dimensões EXIBIDAS (trocadas em 90 e 270), que é o que o grafo recebe.
+    rotation: int = 0
+    # Taxa de quadros provavelmente variável (2.17.0): a taxa nominal (`r_frame_rate`) e a média (`avg_frame_rate`) do
+    # FFprobe diferem em mais de `VFR_RATE_TOLERANCE`. O grafo usa a média como taxa constante; o aviso `SOURCE_VFR`
+    # recomenda `source normalize` para cortes na grade e sincronia confiáveis.
+    variable_frame_rate: bool = False
 
 
 def _error(code: str, message: str, exit_code: int = EXIT_CODES["MEDIA"]) -> CliError:
@@ -163,6 +208,115 @@ def _hevc_is_supported(stream: dict[str, Any]) -> bool:
     )
 
 
+def _color_field(stream: dict[str, Any], key: str) -> str | None:
+    """Campo de cor do FFprobe em minúsculas; ausente, vazio, `unknown` ou `unspecified` valem `None`."""
+
+    value = str(stream.get(key, "")).strip().lower()
+    return None if value in {"", "unknown", "unspecified"} else value
+
+
+def _side_data_types(container: Any) -> list[str]:
+    """Tipos de side data (`side_data_list[].side_data_type`) de um stream ou quadro do FFprobe, em minúsculas."""
+
+    items = container.get("side_data_list") if isinstance(container, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [str(item.get("side_data_type", "")).strip().lower() for item in items if isinstance(item, dict)]
+
+
+def _video_color(stream: dict[str, Any]) -> dict[str, Any]:
+    """Cor do stream de vídeo: os quatro campos marcados, `hdr` e `dolby_vision` (side data do próprio stream).
+
+    A faixa vem de `color_range` e, sem ele, do formato de pixel `yuvj*` (faixa cheia por definição). `hdr` junta a
+    transferência HDR, as primárias BT.2020, o side data de HDR do stream e o Dolby Vision; o side data estático que só
+    aparece nos quadros é somado depois por `_with_frame_hdr`.
+    """
+
+    color_range = _color_field(stream, "color_range")
+    if color_range is None and str(stream.get("pix_fmt", "")).lower().startswith("yuvj"):
+        color_range = FULL_RANGE
+    transfer = _color_field(stream, "color_transfer")
+    primaries = _color_field(stream, "color_primaries")
+    side_data = _side_data_types(stream)
+    dolby_vision = any(item.startswith(DOLBY_VISION_SIDE_DATA_PREFIX) for item in side_data)
+    hdr = (
+        transfer in HDR_COLOR_TRANSFERS
+        or primaries in HDR_COLOR_PRIMARIES
+        or any(item in HDR_SIDE_DATA_TYPES for item in side_data)
+        or dolby_vision
+    )
+    return {
+        "color_space": _color_field(stream, "color_space"),
+        "color_transfer": transfer,
+        "color_primaries": primaries,
+        "color_range": color_range,
+        "hdr": hdr,
+        "dolby_vision": dolby_vision,
+    }
+
+
+VFR_RATE_TOLERANCE = 0.01
+"""Diferença relativa entre a taxa nominal e a média acima da qual a fonte é tratada como de taxa variável. Celulares
+gravam com taxa nominal de 30 ou 120 e média como 29,4; arquivos de taxa constante têm as duas iguais."""
+
+
+def _is_variable_frame_rate(stream: dict[str, Any]) -> bool:
+    """Taxa variável provável: `r_frame_rate` e `avg_frame_rate` válidas e diferentes além de `VFR_RATE_TOLERANCE`.
+
+    ponytail: é a heurística do FFprobe, sem contar pacotes: pega a fonte que muda de taxa (a média se afasta da nominal),
+    não a de quadros com tempos irregulares em torno da nominal (a média continua igual); contar pelo índice de pacotes
+    da revisão (`render/live.build_packet_index`) se esse caso aparecer em material real.
+    """
+
+    nominal = _parse_frame_rate(stream.get("r_frame_rate"))
+    average = _parse_frame_rate(stream.get("avg_frame_rate"))
+    if nominal is None or average is None:
+        return False
+    return abs(nominal - average) / average > VFR_RATE_TOLERANCE
+
+
+QUARTER_TURN_ROTATIONS = (90, 270)
+"""Rotações que trocam largura e altura do quadro exibido. O autorotate do FFmpeg só gira múltiplos de 90 graus; em
+outro ângulo a matriz é ignorada no decode e as dimensões gravadas continuam valendo."""
+
+
+def _video_rotation(stream: dict[str, Any]) -> int:
+    """Rotação de exibição do stream em graus de 0 a 359: matriz de exibição (`side_data_list[].rotation`) ou tag `rotate`.
+
+    Valor ausente, não numérico ou não finito vale 0 (sem rotação), para metadado ruim nunca recusar a fonte.
+    """
+
+    value: Any = None
+    items = stream.get("side_data_list")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and "rotation" in item:
+                value = item["rotation"]
+                break
+    if value is None:
+        tags = stream.get("tags")
+        value = tags.get("rotate") if isinstance(tags, dict) else None
+    try:
+        degrees = float(value)
+    except (TypeError, ValueError):
+        return 0
+    return int(round(degrees)) % 360 if math.isfinite(degrees) else 0
+
+
+def _alpha_prores_is_supported(stream: dict[str, Any]) -> bool:
+    """Confere perfil (4444, 4444 XQ) e formato de pixel com alfa (`yuva444p10le`, `yuva444p12le`) do ProRes.
+
+    Allowlist fechada como a do HEVC: ProRes 422 (sem alfa) e 4444 sem canal alfa não passam.
+    """
+
+    profile = str(stream.get("profile", "")).strip().lower()
+    pixel_format = str(stream.get("pix_fmt", "")).strip().lower()
+    return (
+        profile in {item.lower() for item in ALPHA_LAYER_PRORES_PROFILES}
+        and pixel_format in ALPHA_LAYER_PIXEL_FORMATS
+    )
+
+
 def _map_process_error(error: process.ProcessExecutionError) -> CliError:
     """Converte falha interna de processo em erro seguro da borda de mídia."""
 
@@ -186,8 +340,13 @@ def _validate_probe_payload(
     require_audio: bool,
     require_video: bool,
     enforce_source_limits: bool,
+    allow_alpha_layer: bool = False,
 ) -> MediaMetadata:
-    """Valida metadados comuns e aplica limites somente quando o arquivo é uma fonte."""
+    """Valida metadados comuns e aplica limites somente quando o arquivo é uma fonte.
+
+    `allow_alpha_layer` aceita também ProRes 4444 com alfa em `.mov` (MEDIA-02); quem pede é o plano, que
+    restringe a fonte à camada de vídeo.
+    """
 
     format_data = payload.get("format")
     streams = payload.get("streams")
@@ -245,11 +404,23 @@ def _validate_probe_payload(
             raise _error("MEDIA_UNSUPPORTED", "O codec de áudio da fonte não é aceito.")
 
     video_codec: str | None = None
+    video_alpha = False
     if video_streams:
         if extension not in VIDEO_SOURCE_EXTENSIONS or len(video_streams) != 1:
             raise _error("MEDIA_UNSUPPORTED", "A fonte contém vídeo incompatível com o contrato.")
         video_codec = str(video_streams[0].get("codec_name", "")).lower()
-        if video_codec not in SOURCE_VIDEO_CODECS:
+        if (
+            allow_alpha_layer
+            and video_codec in ALPHA_LAYER_VIDEO_CODECS
+            and extension in ALPHA_LAYER_EXTENSIONS
+        ):
+            if not _alpha_prores_is_supported(video_streams[0]):
+                raise _error(
+                    "MEDIA_UNSUPPORTED",
+                    "O vídeo ProRes precisa ser 4444 com canal alfa.",
+                )
+            video_alpha = True
+        elif video_codec not in SOURCE_VIDEO_CODECS:
             raise _error("MEDIA_UNSUPPORTED", "O codec de vídeo da fonte não é aceito.")
         if video_codec == "hevc" and not _hevc_is_supported(video_streams[0]):
             raise _error(
@@ -289,9 +460,19 @@ def _validate_probe_payload(
     video_frame_rate = None
     video_frame_rate_ratio = None
     video_frame_rate_invalid = False
+    color: dict[str, Any] = {}
+    rotation = 0
+    variable_frame_rate = False
     if video_streams:
+        color = _video_color(video_streams[0])
+        rotation = _video_rotation(video_streams[0])
+        variable_frame_rate = _is_variable_frame_rate(video_streams[0])
         video_width = _parse_positive_int(video_streams[0].get("width"))
         video_height = _parse_positive_int(video_streams[0].get("height"))
+        if rotation in QUARTER_TURN_ROTATIONS:
+            # Dimensões exibidas: o FFmpeg gira o quadro no decode (o vídeo de celular em pé chega em pé ao grafo), e o
+            # encaixe, o recorte, o `reframe`, o canvas da full e o proxy precisam da largura e da altura que chegam.
+            video_width, video_height = video_height, video_width
         rate_value = video_streams[0].get("avg_frame_rate") or video_streams[0].get("r_frame_rate")
         video_frame_rate = _parse_frame_rate(rate_value)
         ratio_value = video_streams[0].get("r_frame_rate") if rate_value in (None, "", "0/0") else rate_value
@@ -318,7 +499,43 @@ def _validate_probe_payload(
         video_frame_rate=video_frame_rate,
         video_frame_rate_ratio=video_frame_rate_ratio,
         video_frame_rate_invalid=video_frame_rate_invalid,
+        video_alpha=video_alpha,
+        rotation=rotation,
+        variable_frame_rate=variable_frame_rate,
+        **color,
     )
+
+
+def _with_frame_hdr(path: Path, metadata: MediaMetadata) -> MediaMetadata:
+    """Soma o side data de HDR do primeiro quadro (mastering display, content light level) aos metadados do HEVC.
+
+    O side data estático do HEVC só aparece nos quadros (`-show_frames`), não no stream; a leitura de um quadro só
+    roda para HEVC que não marca transferência nem primárias, o único caso em que o arquivo pode ser HDR sem dizê-lo
+    (HEVC marcado, como o das câmeras SDR, já tem a resposta no stream). Falha ou saída ilegível da sonda extra não
+    recusa a fonte: o resultado é "sem side data" e a marcação do stream decide.
+    """
+
+    if (
+        metadata.video_codec != "hevc"
+        or metadata.hdr
+        or metadata.color_transfer is not None
+        or metadata.color_primaries is not None
+    ):
+        return metadata
+    arguments = [
+        "-v", "error", "-select_streams", "v:0", "-show_frames", "-read_intervals", "%+#1",
+        "-print_format", "json", str(path),
+    ]
+    try:
+        result = process.run_tool("ffprobe", arguments, timeout_seconds=15)
+        frames = json.loads(result.stdout).get("frames") if result.returncode == 0 else None
+    except (process.ProcessExecutionError, TypeError, ValueError, AttributeError):
+        return metadata
+    if not isinstance(frames, list) or not frames:
+        return metadata
+    if any(item in HDR_SIDE_DATA_TYPES for item in _side_data_types(frames[0])):
+        return replace(metadata, hdr=True)
+    return metadata
 
 
 def _image_is_animated(path: Path) -> bool:
@@ -358,7 +575,7 @@ def _validate_image_probe_payload(
 ) -> MediaMetadata:
     """Aceita somente um stream raster estático cujo codec e formato correspondem à extensão."""
 
-    expected_format, expected_codec = IMAGE_FORMATS[path.suffix.lower()]
+    expected_formats, expected_codec = IMAGE_FORMATS[path.suffix.lower()]
     format_data = payload.get("format")
     streams = payload.get("streams")
     if not isinstance(format_data, dict) or not isinstance(streams, list) or len(streams) != 1:
@@ -366,7 +583,7 @@ def _validate_image_probe_payload(
     stream = streams[0]
     if (
         not isinstance(stream, dict)
-        or format_data.get("format_name") != expected_format
+        or format_data.get("format_name") not in expected_formats
         or stream.get("codec_type") != "video"
         or stream.get("codec_name") != expected_codec
         or _image_is_animated(path)
@@ -393,6 +610,7 @@ def _inspect_media_file(
     require_video: bool,
     allow_image: bool,
     enforce_source_limits: bool,
+    allow_alpha_layer: bool = False,
 ) -> MediaMetadata:
     """Sonda um arquivo regular e aplica a política indicada sem duplicar o parser FFprobe."""
 
@@ -432,14 +650,15 @@ def _inspect_media_file(
         raise _error("MEDIA_PROBE_FAILED", "Os metadados da fonte são inválidos.")
     if is_image:
         return _validate_image_probe_payload(path, size_bytes, payload)
-    return _validate_probe_payload(
+    return _with_frame_hdr(path, _validate_probe_payload(
         path,
         size_bytes,
         payload,
         require_audio=require_audio,
         require_video=require_video,
         enforce_source_limits=enforce_source_limits,
-    )
+        allow_alpha_layer=allow_alpha_layer,
+    ))
 
 
 def inspect_source(
@@ -448,8 +667,12 @@ def inspect_source(
     require_audio: bool = True,
     require_video: bool = False,
     allow_image: bool = False,
+    allow_alpha_layer: bool = False,
 ) -> MediaMetadata:
-    """Inspeciona uma fonte local e mantém os limites de ingestão antes do processamento."""
+    """Inspeciona uma fonte local e mantém os limites de ingestão antes do processamento.
+
+    `allow_alpha_layer` (MEDIA-02) é só do plano: análise, frames e transcrição continuam recusando ProRes.
+    """
 
     return _inspect_media_file(
         input_path,
@@ -457,6 +680,7 @@ def inspect_source(
         require_video=require_video,
         allow_image=allow_image,
         enforce_source_limits=True,
+        allow_alpha_layer=allow_alpha_layer,
     )
 
 

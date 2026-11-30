@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
-import re
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -435,7 +434,8 @@ class FullEquivalenceTests(LiveStreamTestCase):
         O quadro pronto da imagem fica na grade de 25 fps e o ao vivo o punha em `round(T / TB)`: com a fração de
         `T * 25` em 0,5 ou mais, o primeiro quadro da imagem vinha depois de T e o `overlay` entregava o primeiro
         quadro do grafo sem a camada, tanto no quadro de scrub quanto no stream (fixture de 29,97 quadros: quadros
-        43, 44, 45, 49, 50 e 51 diferiam da full). Em `floor(T / TB)` a imagem já existe em T e a fase é a da full.
+        43, 44, 45, 49, 50 e 51 diferiam da full). Hoje a imagem é um quadro único com PTS zero guardado pelo
+        `overlay` (`eof_action=repeat`), então já existe antes de qualquer T.
         Os instantes são quadros da grade de 29,97 dentro da camada (1 a 7 s), com frações de `T * 25` dos dois lados.
         """
 
@@ -494,11 +494,13 @@ class FullEquivalenceTests(LiveStreamTestCase):
                     with self.subTest(canvas=(width, height), windows=windows):
                         graph = build_ffmpeg_graph(document, validation, canvas_width=width,
                                                    canvas_height=height, windows=windows)
-                        # Reconstrói exatamente o ramo anterior: image2 em loop, scale por quadro,
-                        # trim pela timeline inteira. O resto do grafo e as entradas não mudam.
+                        # Reconstrói exatamente o ramo original: image2 em loop, scale por quadro,
+                        # trim pela timeline inteira e overlay que solta a camada no fim do fluxo. O
+                        # resto do grafo e as entradas não mudam. O grafo atual (quadro único guardado
+                        # pelo overlay com `eof_action=repeat`) tem de sair igual pixel a pixel.
                         old_text = graph.filter_complex.replace(
                             "trim=end_frame=1,setpts=PTS-STARTPTS", "trim=duration=8,setpts=PTS-STARTPTS")
-                        old_text = re.sub(r",loop=loop=-1:size=1:start=0,trim=duration=8,setpts=PTS-STARTPTS", "", old_text)
+                        old_text = old_text.replace("eof_action=repeat", "eof_action=pass")
                         previous = replace(graph, filter_complex=old_text)
                         comparisons = []
                         for candidate, legacy in ((previous, True), (graph, False)):
@@ -683,7 +685,7 @@ class ResolutionAndStreamTests(LiveStreamTestCase):
             self.assertEqual(list((workdir / ".tmp").iterdir()), [], "o script de filtro deve ser removido")
 
     def test_image_layer_repeats_one_scaled_frame_without_looping_or_seeking_the_input(self) -> None:
-        """Imagem estática mantém o relógio do ao vivo sem releitura nem escala por quadro."""
+        """Imagem estática entra como um quadro único, sem releitura, escala nem repetição por quadro."""
         with live_workdir() as workdir:
             self.install_sources(workdir)
             document, validation = load(workdir, SCENARIOS["camada_de_imagem"][0])
@@ -696,7 +698,9 @@ class ResolutionAndStreamTests(LiveStreamTestCase):
                     image = arguments.index("-framerate")
                     self.assertEqual(arguments[image + 1 : image + 3], ["25", "-i"])
                     self.assertIn("trim=end_frame=1,setpts=PTS-STARTPTS,format=rgba,scale=", state.graph.filter_complex)
-                    self.assertIn("loop=loop=-1:size=1:start=0", state.graph.filter_complex)
+                    # Sem `loop` no grafo: o overlay guarda o quadro único e o enable decide quando aparece.
+                    self.assertNotIn("loop=loop=", state.graph.filter_complex)
+                    self.assertIn("eof_action=repeat:enable=", state.graph.filter_complex)
 
     def test_scrub_failure_is_a_safe_error_and_leaves_no_temporary_file(self) -> None:
         with live_workdir() as workdir:

@@ -429,8 +429,9 @@ class SourceContractTests(unittest.TestCase):
 
     def test_hevc_main_and_main10_are_accepted_in_mp4_and_mov(self) -> None:
         for extension in (".mp4", ".mov"):
-            for profile, pixel_format in (("Main", "yuv420p"), ("Main 10", "yuv420p10le")):
-                with self.subTest(extension=extension, profile=profile):
+            # `yuvj420p` é o `yuv420p` de faixa cheia (phase 21): aceito, e o grafo o leva à faixa de TV.
+            for profile, pixel_format in (("Main", "yuv420p"), ("Main 10", "yuv420p10le"), ("Main", "yuvj420p")):
+                with self.subTest(extension=extension, profile=profile, pixel_format=pixel_format):
                     metadata = self.inspect(
                         extension,
                         probe_payload(video_stream("hevc", profile, pixel_format), audio_stream()),
@@ -471,7 +472,7 @@ class SourceContractTests(unittest.TestCase):
             ("Rext", "yuv420p10le"),
             ("Main Still Picture", "yuv420p"),
             ("Main 10", "yuv422p10le"),
-            ("Main", "yuvj420p"),
+            ("Main 4:4:4", "yuvj444p"),
             ("", "yuv420p"),
         )
         messages = set()

@@ -21,6 +21,7 @@ from editor.media import MAX_SOURCE_SIZE_BYTES, inspect_source
 from editor.render.full import render_full
 from editor.render.preview import _validate_rendered_preview
 from tests.support import remove_tree, require_fixtures, require_tools
+from tests.test_approval import remove_layers, write_legacy_approval
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -268,16 +269,17 @@ class FullRenderTests(unittest.TestCase):
             self.assertFalse((workdir / "preview.mp4").exists())
 
     def test_a9_approval_recorded_before_the_audio_correction_still_authorizes_the_full(self) -> None:
-        """A9: o `approval.json` v2 versionado (gravado antes da correção do limiter) segue valendo, com o mesmo hash.
+        """A9: o `approval.json` v2 gravado antes da correção do limiter segue valendo, com o mesmo hash.
 
         A correção de áudio da phase 10 muda o áudio da full, mas não o plano canônico nem as fontes, que são o que a
-        aprovação vincula. Critério de preservação: passa antes e depois da correção.
+        aprovação vincula. Critério de preservação: passa antes e depois da correção. O plano não tem texto: com texto a
+        aprovação vincula também a fonte tipográfica e o registro v2 deixa de bastar (phase 21).
         """
 
         with workspace_tempdir() as workdir:
             copy_workflow(workdir)
-            shutil.copy2(WORKFLOW_DIR / "approval.json", workdir / "approval.json")
-            recorded = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
+            remove_layers(workdir)
+            recorded = write_legacy_approval(workdir)
             self.assertEqual(recorded["schema_version"], 2)
 
             result = run_module("render", "full", "--workdir", str(workdir.resolve()), "--json")

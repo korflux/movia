@@ -18,7 +18,9 @@ from editor.render import live
 from editor.render.ffmpeg_graph import build_ffmpeg_graph
 from editor.render.windows import TimeWindow, remaining_reads
 from editor.plan.validation import load_validated_plan
-from tests.test_live_stream import live_workdir, parse_framemd5
+from tests.test_finish_review import window_digests
+from tests.test_live_stream import (TEXT_LAYER, LiveStreamTestCase, full_outputs, live_outputs, live_workdir, load,
+                                    parse_framemd5)
 from tests.test_decode_windows import plan, segment
 
 
@@ -778,8 +780,8 @@ class ReviewGridFidelityTests(unittest.TestCase):
         O quadro pronto da imagem fica na grade de 25 quadros por segundo e a janela o punha em
         `round(T / TB)`: com T a mais da metade de um quadro de 25 depois do último tick, o primeiro quadro da
         imagem vinha depois de T e o `overlay` entregava o primeiro quadro da janela sem a camada (a barra
-        preta do S04E41 piscava na emenda, janela 9898). Em `floor(T / TB)` ele já existe em T e a fase da
-        grade é a da full.
+        preta do S04E41 piscava na emenda, janela 9898). Hoje a imagem é um quadro único com PTS zero guardado
+        pelo `overlay` (`eof_action=repeat`), então já existe antes do início de qualquer janela.
         """
         image = Path(__file__).resolve().parent / "fixtures" / "phase-1" / "images" / "alpha.png"
         with live_workdir() as root:
@@ -1800,6 +1802,71 @@ class ReviewAudioTimestampTests(unittest.TestCase):
                 self.assertEqual(len(preview) // frame_bytes, samples, "a preview não tem as amostras da montagem")
                 self.assertEqual(persisted[priming * frame_bytes:(priming + samples) * frame_bytes], preview,
                                  "o áudio persistido não é o PCM da preview da mesma cadeia")
+
+# --- Caixa de fundo na revisão (phase 20, A10) ---------------------------------------------------------
+
+
+BOX_LAYER = {
+    **TEXT_LAYER, "start_s": 0.5, "end_s": 3.5, "size_px": 14,
+    "box": {"color": "#FF0000", "opacity": 0.6, "padding_px": 6},
+}
+"""Camada de texto da fonte sintética (160x90) com caixa translúcida, sombra e contorno, visível de 0,5 a 3,5 s."""
+
+BOX_CAPTIONS = {
+    "style": {"font": "Arial", "size_px": 12, "color": "#FFFFFF",
+              "box": {"color": "#0000FF", "opacity": 0.8, "padding_px": 4}},
+    "items": [{"source_id": "main", "in_s": 3.0, "out_s": 5.0, "text": "Legenda com caixa"}],
+}
+"""Legenda de 1,0 a 3,0 s na timeline (o segmento lê a fonte de 2 a 6 s) com caixa própria."""
+
+
+class ReviewBoxEquivalenceTests(LiveStreamTestCase):
+    """A10: a revisão ao vivo, o scrub e as janelas da revisão mostram a caixa da camada e da legenda como a full."""
+
+    def box_document(self, workdir: Path) -> tuple[dict, dict]:
+        """Instala as fontes e valida o plano de 4 s com a camada e a legenda com caixa."""
+
+        self.install_sources(workdir)
+        document = plan([segment(2, 6)], layers=[BOX_LAYER])
+        document["captions"] = BOX_CAPTIONS
+        return load(workdir, document)
+
+    def test_a10_stream_scrub_and_review_windows_equal_the_full_with_boxes(self) -> None:
+        """A10: de qualquer T (início, meio da camada e da legenda, perto do fim) e em janelas iniciadas no meio, o quadro é o da full."""
+
+        with live_workdir() as workdir:
+            document, validation = self.box_document(workdir)
+            reference = [digest for _, _, digest in full_outputs(workdir, document, validation).frames]
+            self.assertEqual(len(reference), 100)
+            # A caixa precisa estar nos quadros da full: sem `box` na camada e na legenda os quadros mudam.
+            plain = {**document, "layers": [{key: value for key, value in BOX_LAYER.items() if key != "box"}],
+                     "captions": {**BOX_CAPTIONS, "style": {key: value for key, value in BOX_CAPTIONS["style"].items()
+                                                            if key != "box"}}}
+            plain_document, plain_validation = load(workdir, plain)
+            plain_frames = [digest for _, _, digest in full_outputs(workdir, plain_document, plain_validation).frames]
+            for index in (15, 40, 60, 80):  # 0,6 s (só a camada), 1,6 s e 2,4 s (camada e legenda), 3,2 s (só a camada)
+                self.assertNotEqual(reference[index], plain_frames[index], f"o quadro {index} deve mostrar a caixa")
+            document, validation = load(workdir, document)
+
+            for start in (0, 0.64, 1.0, 2.2, 3.2):
+                with self.subTest(parte="stream", t=start):
+                    state, produced = live_outputs(workdir, document, validation, start)
+                    first = round(start * state.frame_rate)
+                    self.assertEqual([digest for _, _, digest in produced.frames], reference[first:])
+                with self.subTest(parte="scrub", t=start):
+                    scrub = live.prepare_live(workdir, document, validation, start, "full", audio=False)
+                    tail = ["-map", f"[{scrub.graph.video_label}]", "-frames:v", "1", "-an", "-f", "framemd5", "-"]
+                    with live.filter_script(workdir, scrub) as script:
+                        result = subprocess.run(
+                            [str(dependencies.resolve_executable("ffmpeg")), *live.live_arguments(scrub, script, tail)],
+                            capture_output=True, check=True, timeout=120,
+                        ).stdout.decode()
+                    self.assertEqual([digest for _, _, digest in parse_framemd5(result)],
+                                     [reference[round(start * scrub.frame_rate)]])
+            for first, count in ((0, 100), (20, 30), (33, 30), (61, 39)):  # janelas que começam no meio da camada e da legenda
+                with self.subTest(parte="janela", janela=(first, count)):
+                    state = live.prepare_review_video(workdir, document, validation, first, count, "full")
+                    self.assertEqual(window_digests(workdir, state), reference[first:first + count])
 
 
 if __name__ == '__main__':

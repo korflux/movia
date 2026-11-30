@@ -19,10 +19,22 @@ ROOT_FIELDS = frozenset(
         "layers",
         "audio_processing",
         "captions",
+        "audio_tracks",
     }
 )
 PLAN_SCHEMA_VERSION = 2
-PROFILE_FIELDS = frozenset({"aspect_ratio", "max_full_width", "letterbox", "grain", "vignette"})
+# `filter` em `profile`, `segments[].video`, `segments[].audio` e `audio_processing` é o filtro FFmpeg livre (PLAN-03),
+# validado por `plan/filters.py`.
+PROFILE_FIELDS = frozenset(
+    {"aspect_ratio", "max_full_width", "letterbox", "grain", "vignette", "filter", "hdr_tonemap"}
+)
+HDR_TONEMAP_DEFAULT = True
+"""`profile.hdr_tonemap` (2.17.0, decisão 1 do plano aprovado em 2026-11-29): fonte HDR usada sem `input_lut` passa por
+tone mapping para SDR BT.709; `false` mantém a conversão direta da 2.16 (imagem lavada e aviso `HDR_NOT_TONEMAPPED`)."""
+HDR_TONEMAP_OPERATOR = "hable"
+"""Curva do `tonemap` do FFmpeg: `hable` comprime os realces sem estourá-los e mantém o meio-tom natural."""
+HDR_TONEMAP_REFERENCE_NITS = 100
+"""Luminância de referência (`npl` do `zscale`) com que o PQ e o HLG viram luz linear antes do tone mapping."""
 DEFAULT_MAX_FULL_WIDTH = 1_920
 MIN_MAX_FULL_WIDTH = 32
 MAX_MAX_FULL_WIDTH = 3_840
@@ -141,9 +153,31 @@ def letterbox_visible_box(box: Mapping[str, float]) -> dict[str, float]:
     }
 
 
-SOURCE_FIELDS = frozenset({"id", "kind", "path"})
+SOURCE_FIELDS = frozenset({"id", "kind", "path", "input_lut"})
+"""`input_lut` (phase 21) é o caminho de um `.cube`, só em fonte `kind: "video"`: a LUT de conversão (por exemplo, de
+log para BT.709) vale em todo uso da fonte, em segmento e em camada `type: "video"`."""
+
 SEGMENT_FIELDS = frozenset({"video", "audio"})
-VIDEO_FIELDS = frozenset({"source_id", "in_s", "out_s", "fit", "motion", "reframe"})
+VIDEO_FIELDS = frozenset({"source_id", "in_s", "out_s", "fit", "motion", "reframe", "look", "filter"})
+
+# --- LUT de conversão e look (`sources[].input_lut`, `segments[].video.look`, phase 21) ---
+# Fonte única das extensões, dos limites do `.cube` e dos campos do look, lida pela validação (`plan/lut.py`,
+# `plan/validation.py`) e, depois, por `capabilities`.
+CUBE_EXTENSION = ".cube"
+"""Única extensão aceita para `input_lut` e `look.path` (sem diferenciar maiúsculas)."""
+
+CUBE_MAX_BYTES = 16 * 1024**2
+"""Teto de tamanho do `.cube`: acima disso o arquivo é recusado antes de qualquer leitura."""
+
+CUBE_SIZE_RANGE = (2, 65)
+"""Faixa fechada de `LUT_3D_SIZE` aceita, `(mínimo, máximo)`; o arquivo tem exatamente `N^3` linhas de dados."""
+
+LOOK_FIELDS = frozenset({"path", "intensity"})
+LOOK_DEFAULTS = {"intensity": 1.0}
+"""Intensidade quando o look não a declara: 1 aplica a LUT inteira."""
+
+LOOK_RANGES = {"intensity": (0.0, 1.0)}
+"""Faixa fechada da intensidade, `(mínimo, máximo)`: 0 equivale a não aplicar o look e 1 aplica a LUT inteira."""
 MOTION_FIELDS = frozenset({"from", "to"})
 MOTION_STATE_FIELDS = frozenset({"x", "y", "zoom"})
 MOTION_ZOOM_MIN = 0.5
@@ -169,23 +203,51 @@ REFRAME_INTERPOLATIONS = ("ease", "linear")
 
 DEFAULT_REFRAME_INTERPOLATION = "ease"
 MAX_CUT_DURATION_SECONDS = 30.0
-AUDIO_FIELDS = frozenset({"mode", "tracks"})
+AUDIO_FIELDS = frozenset({"mode", "tracks", "filter"})
 TRACK_FIELDS = frozenset({"source_id", "in_s", "out_s", "gain_db", "loop"})
-CUT_FIELDS = frozenset({"after_segment", "type", "duration_s"})
+CUT_FIELDS = frozenset({"after_segment", "type", "duration_s", "crossfade"})
+"""Campos de `cuts[]`. `crossfade` (phase 18) é booleano opcional, padrão `false`: com `true` a sobreposição do corte J ou L
+ganha fade equal-power (`afade curve=qsin`) nos dois lados, com a duração de `duration_s`. Ausente, o plano, o hash e o
+grafo são os da 2.9.0."""
+
+# --- Trilhas de áudio com posição própria (`audio_tracks[]`, phase 17) ---
+# Fonte única da allowlist, dos roles, das faixas e dos tetos, lida pela validação, pelo grafo e por `capabilities`.
+# Campo opcional de topo: ausente, o plano, o hash e o grafo são os da 2.8.0. Com a lista vazia o grafo e a validação são
+# os de antes, mas o documento cru ganha a chave e `plan_sha256` muda (a 2.8.0 recusava o campo).
+AUDIO_TRACK_FIELDS = frozenset(
+    {"source_id", "role", "start_s", "end_s", "in_s", "gain_db", "loop", "fade_in_s", "fade_out_s", "gain_points"}
+)
+"""Campos de cada trilha; `source_id`, `role`, `start_s` e `end_s` são obrigatórios e o resto tem padrão."""
+
+AUDIO_TRACK_ROLES = ("voice", "music", "effect")
+"""Allowlist de `role`. É o barramento do ducking (phase 19): `voice` conta como fala e dispara a redução, `music` é a
+única reduzida e `effect` não é reduzido nem dispara. Sem `audio_processing.ducking` o `role` só é validado e registrado."""
+
+GAIN_POINT_FIELDS = frozenset({"t_s", "gain_db"})
+"""Campos de cada ponto de ganho, com `t_s` contado do início da trilha."""
+
+AUDIO_TRACK_GAIN_MIN_DB = -60.0
+AUDIO_TRACK_GAIN_MAX_DB = 12.0
+"""Faixa do ganho da trilha, de cada ponto de ganho e da faixa de segmento (mesma regra de `_validate_track`)."""
+
+MAX_AUDIO_TRACKS = 32
+# ponytail: 32 trilhas por plano, ampliar quando uma montagem real precisar de mais camadas sonoras simultâneas
+MAX_AUDIO_TRACK_GAIN_POINTS = 64
+# ponytail: 64 pontos de ganho por trilha, ampliar quando uma automação real precisar de curva mais densa
 LAYER_COMMON_FIELDS = frozenset(
     {"type", "start_s", "end_s", "x", "y", "width", "height"}
 )
 TEXT_LAYER_FIELDS = LAYER_COMMON_FIELDS | frozenset(
-    {"text", "font", "size_px", "color", "align", "wrap", "shadow", "outline"}
+    {"text", "font", "size_px", "color", "align", "wrap", "shadow", "outline", "box"}
 )
 IMAGE_LAYER_FIELDS = LAYER_COMMON_FIELDS | frozenset({"source_id", "fit"})
 VIDEO_LAYER_FIELDS = LAYER_COMMON_FIELDS | frozenset(
     {"source_id", "in_s", "out_s", "fit"}
 )
 
-# --- Estilo da camada de texto: sombra e contorno (`layers[].shadow` e `layers[].outline`, phase 5) ---
+# --- Estilo da camada de texto: sombra, contorno e caixa (`layers[].shadow`, `.outline` e `.box`, phases 5 e 20) ---
 # Fonte única da allowlist, das faixas e dos padrões, lida pela validação, pelo grafo e por
-# `capabilities`. Só a camada `text` aceita os dois campos (em `image` e `video` valem as allowlists
+# `capabilities`. Só a camada `text` aceita os três campos (em `image` e `video` valem as allowlists
 # acima, que não os listam). Todos os valores em pixels são definidos na largura da full e a
 # preview os escala pela mesma razão do `size_px` (ver `render/ffmpeg_graph.py`).
 SHADOW_FIELDS = frozenset({"offset_x_px", "offset_y_px", "blur_px", "color", "opacity"})
@@ -215,11 +277,28 @@ OUTLINE_WIDTH_MIN = 1
 OUTLINE_WIDTH_MAX = 30
 DEFAULT_OUTLINE_COLOR = "#000000"
 
+BOX_FIELDS = frozenset({"color", "opacity", "padding_px", "mode"})
+"""Campos aceitos em `box` (caixa de fundo da camada de texto e de `captions.style`); todos têm padrão, então `{}` vale."""
+
+BOX_OPACITY_MIN = 0.0
+BOX_OPACITY_MAX = 1.0
+DEFAULT_BOX_OPACITY = 1.0
+DEFAULT_BOX_COLOR = "#000000"
+BOX_PADDING_MIN = 0
+BOX_PADDING_MAX = 100
+DEFAULT_BOX_PADDING_PX = 10
+BOX_MODE_BLOCK = "block"
+BOX_MODE_LINE = "line"
+BOX_MODES = (BOX_MODE_BLOCK, BOX_MODE_LINE)
+DEFAULT_BOX_MODE = BOX_MODE_BLOCK
+"""`mode` da caixa (2.17.0): `block`, uma caixa com a largura da linha mais longa (o de antes), ou `line`, uma por linha."""
+"""`padding_px` é a folga inteira nos quatro lados, definida na largura da full (a preview a escala como o `size_px`)."""
+
 # --- Legendas ancoradas na fala da fonte (phase 6): contrato compartilhado com capabilities ---
 CAPTIONS_FIELDS = frozenset({"style", "items"})
 CAPTION_ITEM_FIELDS = frozenset({"source_id", "in_s", "out_s", "text"})
 CAPTION_STYLE_FIELDS = frozenset({
-    "font", "size_px", "color", "align", "shadow", "outline", "x", "y", "width", "height"
+    "font", "size_px", "color", "align", "shadow", "outline", "box", "x", "y", "width", "height"
 })
 MIN_CAPTION_ITEMS = 1
 MAX_CAPTION_ITEMS = 2_000
@@ -239,8 +318,18 @@ DEFAULT_CAPTION_BOXES = {
 Com `profile.letterbox` a caixa do 16:9 é reescalada para a área visível (`letterbox_visible_box`).
 """
 
-AUDIO_PROCESSING_FIELDS = frozenset({"normalize_loudness", "target_lufs", "limiter", "ducking"})
+AUDIO_PROCESSING_FIELDS = frozenset({"normalize_loudness", "target_lufs", "limiter", "ducking", "filter"})
 LIMITER_FIELDS = frozenset({"enabled", "ceiling_dbfs"})
+
+# --- Ducking da música sob a fala (`audio_processing.ducking`, phase 19) ---
+# Fonte única dos campos, das faixas e dos padrões, lida pela validação (e por `capabilities`). `false` ou ausente é o
+# plano da 2.11.0; o objeto (inclusive `{}`) liga o ducking e os campos ausentes valem `DUCKING_DEFAULTS`.
+DUCKING_FIELDS = frozenset({"reduction_db", "attack_s", "release_s"})
+DUCKING_DEFAULTS = {"reduction_db": -12.0, "attack_s": 0.1, "release_s": 0.6}
+"""Redução da música (dB, negativa), tempo de descida e tempo de subida (s) quando o campo não é declarado."""
+
+DUCKING_RANGES = {"reduction_db": (-40.0, 0.0), "attack_s": (0.01, 2.0), "release_s": (0.05, 5.0)}
+"""Faixa fechada aceita de cada campo, `(mínimo, máximo)`."""
 
 SOURCE_KINDS = frozenset({"video", "audio", "image"})
 FIT_MODES = frozenset({"preserve", "contain", "crop"})

@@ -45,9 +45,11 @@ as primeiras 12 amostras depois de T diferem da full, que o tem aquecido).
 
 from __future__ import annotations
 
+from array import array
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import hashlib
 import math
@@ -65,7 +67,7 @@ from .. import dependencies, process
 from ..contracts import EXIT_CODES, CliError
 from ..plan.schema import MAX_MAX_FULL_WIDTH
 from ..workdir import PreviewLayout, _ensure_directory, resolve_plan, validate_workdir
-from .ffmpeg_graph import FfmpegGraph, build_ffmpeg_graph, build_review_audio_graph
+from .ffmpeg_graph import FfmpegGraph, batched_audio_inputs, build_ffmpeg_graph, build_review_audio_graph
 from .preview import (
     _build_ffmpeg_arguments,
     _cleanup_filter_script,
@@ -111,6 +113,10 @@ SCRUB_JPEG_QUALITY = 3
 
 SCRUB_TIMEOUT_S = 30.0
 """Prazo da extração de um quadro; passado isso o FFmpeg é encerrado e o pedido falha."""
+
+FRAME_WINDOW_SLACK = 2
+"""Quadros a mais no fim da janela do quadro do scrub e do lote (`prepare_live(frames=...)`): folga para o último quadro
+pedido sair inteiro mesmo com o `trim` da janela arredondado à grade."""
 
 SOURCE_VIEW_KINDS = ("video", "audio")
 """Tipos de fonte que o modo Fonte confere: imagem estática não tem tempo nem som e fica fora."""
@@ -299,18 +305,22 @@ def snap_start(start_s: object, duration_s: float, frame_rate: float) -> float:
 
 
 def _without_audio(document: Mapping[str, Any]) -> dict[str, Any]:
-    """Cópia do plano com todos os segmentos mudos: o grafo do scrub só precisa do vídeo.
+    """Cópia do plano sem áudio (segmentos mudos e sem `audio_tracks`): o grafo do scrub e do vídeo ao vivo só precisa do vídeo.
 
     Sem áudio nenhum filtro de áudio é construído e as fontes só de áudio nem são abertas. O
     vídeo do grafo não depende do áudio, então o quadro é o mesmo do stream.
     """
 
-    return {
+    silent = {
         **document,
         "segments": [
             {**segment, "audio": {"mode": "mute", "tracks": []}} for segment in document["segments"]
         ],
     }
+    # As trilhas de `audio_tracks` (phase 17) também são áudio: saem do grafo de vídeo e das leituras de vídeo
+    # (`remaining_reads`), para o vídeo ao vivo não abrir as fontes delas nem mudar a chave das janelas de vídeo.
+    silent.pop("audio_tracks", None)
+    return silent
 
 
 def review_frame_rate(document: Mapping[str, Any], validation: Mapping[str, Any]) -> Fraction:
@@ -340,8 +350,15 @@ def review_frame_index(start_s: object, duration_s: float, frame_rate: Fraction)
 
 
 def _review_video_clock(path: str) -> tuple[Fraction, Fraction]:
-    """Obtém a base do stream e a origem do contêiner para converter PTS sem arredondar."""
+    """Obtém a base do stream e a origem do contêiner para converter PTS sem arredondar.
 
+    Com o índice de pacotes da fonte pronto (`ready_packet_index`) devolve o relógio dele, sem processo: é o mesmo FFprobe,
+    lido quando o índice foi construído para o mesmo `(caminho, tamanho, mtime_ns)`.
+    """
+
+    index = ready_packet_index(path)
+    if index is not None:
+        return index.time_base, index.origin
     try:
         result = process.run_tool(
             "ffprobe",
@@ -390,6 +407,182 @@ _FIRST_FRAME_CACHE: dict[tuple[str, int, int, str], Fraction] = {}
 _FIRST_FRAME_CACHE_LOCK = threading.Lock()
 
 
+PACKET_INDEX_TIMEOUT_S = 600.0
+"""Prazo da passada única do FFprobe que indexa uma fonte; passado isso ela é encerrada e a fonte fica sem índice."""
+
+PACKET_INDEX_MAX_PACKETS = 4_000_000
+"""Teto de pacotes de vídeo lidos por índice (cerca de 37 h a 30 quadros): acima disso a fonte fica sem índice."""
+
+PACKET_INDEX_MAX_SOURCES = 64
+"""Fontes com índice guardado em memória por processo; acima disso sai o mais antigo."""
+
+
+@dataclass(frozen=True)
+class PacketIndex:
+    """Pacotes do primeiro vídeo de uma fonte, de uma passada só do FFprobe (`build_packet_index`).
+
+    `pts` são os PTS de todos os pacotes, em ordem crescente, e `keyframes` os dos pacotes chave, em ticks da base do stream;
+    `time_base` e `origin` são os de `_review_video_clock`. `clean` é falso quando algum pacote veio sem PTS, descartado ou
+    corrompido: aí o índice ainda responde o relógio e o quadro-chave, mas o primeiro quadro do recorte volta às sondagens
+    de sempre, que tratam esses pacotes (`_first_source_pts_by_frames`).
+    """
+
+    time_base: Fraction
+    origin: Fraction
+    pts: array
+    keyframes: array
+    clean: bool
+
+
+_PACKET_INDEXES: dict[tuple[str, int, int], PacketIndex] = {}
+_PACKET_INDEX_BUILDS: dict[tuple[str, int, int], subprocess.Popen[bytes]] = {}
+_PACKET_INDEX_LOCK = threading.Lock()
+
+
+def _source_identity(path: str | Path) -> tuple[str, int, int] | None:
+    """`(caminho, tamanho, mtime_ns)`: a validade do índice, a mesma do cache de janelas e do proxy; `None` sem o arquivo."""
+
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return str(path), info.st_size, info.st_mtime_ns
+
+
+def ready_packet_index(path: str | Path) -> PacketIndex | None:
+    """Índice já construído da fonte no estado atual do arquivo, ou `None`; nunca constrói nem chama processo."""
+
+    key = _source_identity(path)
+    if key is None:
+        return None
+    with _PACKET_INDEX_LOCK:
+        return _PACKET_INDEXES.get(key)
+
+
+def build_packet_index(path: str | Path, clock: tuple[Fraction, Fraction] | None = None) -> bool:
+    """Indexa os pacotes do primeiro vídeo da fonte numa passada só do FFprobe e guarda o índice; devolve se ficou pronto.
+
+    Fonte já indexada no estado atual devolve `True` sem processo. Falha (FFprobe ausente, erro, prazo, saída fora do
+    formato, teto de pacotes, encerramento por `stop_packet_index_builds`) devolve `False` e não guarda nada: quem lê
+    continua nas sondagens por janela. Bloqueia até o fim da passada (cerca de 0,5 s por minuto de fonte 4K, medido em
+    2026-11-28), então quem chama é uma thread de fundo da revisão (`ui/review.py`), nunca o pedido do cursor.
+    """
+
+    key = _source_identity(path)
+    if key is None:
+        return False
+    with _PACKET_INDEX_LOCK:
+        if key in _PACKET_INDEXES:
+            return True
+        if key in _PACKET_INDEX_BUILDS:
+            return False
+    executable = dependencies.resolve_executable("ffprobe")
+    if executable is None:
+        return False
+    try:
+        time_base, origin = clock or _review_video_clock(str(path))
+    except CliError:
+        return False
+    try:
+        child = subprocess.Popen(
+            [str(executable), "-v", "error", "-select_streams", "v:0", "-show_packets",
+             "-show_entries", "packet=pts,flags", "-of", "csv=p=0", str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    with _PACKET_INDEX_LOCK:
+        _PACKET_INDEX_BUILDS[key] = child
+    timer = threading.Timer(PACKET_INDEX_TIMEOUT_S, child.kill)
+    timer.start()
+    pts_values, keyframes, clean, complete = array("q"), array("q"), True, False
+    try:
+        assert child.stdout is not None
+        for line in child.stdout:
+            if len(line) > 256 or len(pts_values) >= PACKET_INDEX_MAX_PACKETS:
+                break
+            text, _, flags = line.decode("ascii", "replace").strip().partition(",")
+            try:
+                value = int(text)
+            except ValueError:
+                clean = False  # pacote sem PTS (`N/A`): não entra na busca por PTS
+                continue
+            if "D" in flags or "C" in flags:
+                clean = False
+            pts_values.append(value)
+            if "K" in flags:
+                keyframes.append(value)
+        else:
+            complete = child.wait() == 0
+    except OSError:
+        complete = False
+    finally:
+        timer.cancel()
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
+        with _PACKET_INDEX_LOCK:
+            _PACKET_INDEX_BUILDS.pop(key, None)
+    if not complete or not pts_values or _source_identity(path) != key:
+        return False
+    index = PacketIndex(time_base, origin, array("q", sorted(pts_values)), array("q", sorted(keyframes)), clean)
+    with _PACKET_INDEX_LOCK:
+        while len(_PACKET_INDEXES) >= PACKET_INDEX_MAX_SOURCES:
+            del _PACKET_INDEXES[next(iter(_PACKET_INDEXES))]
+        _PACKET_INDEXES[key] = index
+    return True
+
+
+def stop_packet_index_builds() -> None:
+    """Encerra as passadas de indexação em andamento (o `shutdown` da revisão); os índices prontos ficam em memória."""
+
+    with _PACKET_INDEX_LOCK:
+        children = list(_PACKET_INDEX_BUILDS.values())
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+
+
+def _indexed_first_pts(index: PacketIndex, position: float) -> Fraction | None:
+    """Primeiro quadro do recorte pelo índice: o menor PTS a partir do limiar, a mesma regra de `_first_source_pts_by_packets`.
+
+    Limiar, início e fim da leitura são os da sondagem por pacotes (posição em 6 casas ao tick, um tick antes da posição e
+    `FIRST_FRAME_PACKET_SPAN_S` depois). `None` (o chamador cai na sondagem por quadros, como quando os pacotes não bastam)
+    com índice não limpo ou sem PTS a partir do limiar até o fim desse intervalo.
+    """
+
+    if not index.clean:
+        return None
+    origin_ticks = _ticks(index.origin, index.time_base)
+    threshold = _ticks(Fraction(f"{float(position):.6f}"), index.time_base) + origin_ticks
+    start = Fraction(str(position)) + index.origin - index.time_base
+    limit = _ticks(start + Fraction(FIRST_FRAME_PACKET_SPAN_S), index.time_base)
+    found = bisect_left(index.pts, threshold)
+    if found == len(index.pts) or index.pts[found] > limit:
+        return None
+    return index.pts[found] * index.time_base - index.origin
+
+
+def _indexed_keyframe(index: PacketIndex, position: float) -> float:
+    """Quadro-chave anterior ao cursor pelo índice: o maior PTS chave até o tick do cursor, a regra de `_review_keyframe`.
+
+    É o que as duas leituras de `_review_keyframe` encontram: a busca pelo cursor cai no último pacote chave com DTS até
+    ele, e quando esse chave só aparece depois do cursor (B-frames) a segunda busca recua ao anterior; o índice vai direto
+    ao último chave com PTS até o cursor. Sem chave até o cursor, ou chave antes da origem, é o mesmo erro seguro.
+    """
+
+    limit = _ticks(Fraction(str(position)) + index.origin, index.time_base)
+    found = bisect_right(index.keyframes, limit) - 1
+    if found < 0:
+        raise _error("MEDIA_PROBE_FAILED", "Nao foi possivel preparar a janela da fonte.", EXIT_CODES["MEDIA"])
+    keyframe = index.keyframes[found] * index.time_base - index.origin
+    if keyframe < 0:
+        raise _error("MEDIA_PROBE_FAILED", "Nao foi possivel preparar a janela da fonte.", EXIT_CODES["MEDIA"])
+    return float(keyframe)
+
+
 def _review_first_source_pts(
     path: str, position: float, end_s: float, clock: tuple[Fraction, Fraction] | None = None,
 ) -> Fraction:
@@ -401,7 +594,10 @@ def _review_first_source_pts(
        de novo. Erro nunca é guardado.
     2. Pacotes (`_first_source_pts_by_packets`): o PTS do pacote é o do quadro, então basta o menor PTS de pacote a partir
        do limiar, sem decodificar. A leitura por quadros decodificava do quadro-chave anterior até a posição, o que
-       custava segundos numa fonte 4K de GOP longo (4,9 s no S04E41) a cada janela fria.
+       custava segundos numa fonte 4K de GOP longo (4,9 s no S04E41) a cada janela fria. Com o índice de pacotes da
+       fonte pronto (`build_packet_index`, construído em segundo plano pela revisão) a mesma regra sai dele por busca em
+       memória (`_indexed_first_pts`), sem um FFprobe por segmento (cerca de 0,28 s cada, medido em 2026-11-28); sem
+       índice, um FFprobe limitado a partir da posição.
     3. Quadros (`_first_source_pts_by_frames`), só quando os pacotes não respondem (sem PTS, pacote descartado ou
        corrompido, nenhum pacote depois do limiar).
 
@@ -420,8 +616,13 @@ def _review_first_source_pts(
             cached = _FIRST_FRAME_CACHE.get(key)
         if cached is not None:
             return cached
-    time_base, origin = clock or _review_video_clock(path)
-    value = _first_source_pts_by_packets(path, position, time_base, origin)
+    index = ready_packet_index(path)
+    if index is not None:
+        time_base, origin = index.time_base, index.origin
+        value = _indexed_first_pts(index, position)
+    else:
+        time_base, origin = clock or _review_video_clock(path)
+        value = _first_source_pts_by_packets(path, position, time_base, origin)
     if value is None:
         value = _first_source_pts_by_frames(path, position, end_s, (time_base, origin))
     if key is not None:
@@ -554,7 +755,12 @@ def _review_keyframe(path: str, position: float, clock: tuple[Fraction, Fraction
     Com B-frames o seek é por DTS, que antecede o PTS do quadro-chave: um cursor entre os dois devolve um
     quadro-chave que só aparece depois dele, e os quadros do cursor ainda vêm do quadro-chave anterior. Nesse
     caso a segunda leitura procura abaixo do DTS do primeiro, que é o anterior ao cursor.
+
+    Com o índice de pacotes da fonte pronto a resposta sai dele, sem processo (`_indexed_keyframe`).
     """
+    index = ready_packet_index(path)
+    if index is not None:
+        return _indexed_keyframe(index, position)
     try:
         time_base, origin = clock or _review_video_clock(path)
         absolute_position = Fraction(str(position)) + origin
@@ -693,13 +899,18 @@ def review_window_key(workdir: str | Path, document: Mapping[str, Any], validati
     a janela usa: monta o grafo da janela com o plano mudo, o mesmo canvas, a mesma grade e os mesmos índices,
     com as origens e o início de decodificação como valores-semente (zero e o início da janela), porque os
     valores reais só o FFprobe conhece e são função do arquivo, que entra pela identidade. Entram também:
-    a identidade (caminho, tamanho e `mtime_ns`) de cada fonte que o grafo abre e dos arquivos de fonte
-    resolvidos, os argumentos do encoder, a resolução, a taxa, os índices e `REVIEW_WINDOW_KEY_VERSION`.
+    a identidade (caminho, tamanho e `mtime_ns`) de cada fonte que o grafo abre, dos arquivos de fonte
+    resolvidos e dos `.cube` do plano (`luts`, só quando há algum: o grafo leva o caminho do `.cube` e não o conteúdo, então
+    trocar o arquivo precisa mudar a chave), os argumentos do encoder, a resolução, a taxa, os índices e
+    `REVIEW_WINDOW_KEY_VERSION`. Plano sem `.cube` tem a chave de antes, byte a byte.
 
     A leitura do proxy NÃO entra: a janela vale igual composta do original ou do proxy válido, e uma janela
     feita antes de o proxy existir continua válida depois dele, que é o que permite reabrir sem recompor.
     Não há ffprobe nem processo aqui, só o grafo em memória, então conferir um acerto é barato.
 
+    ponytail: a identidade do `.cube` é tamanho e `mtime_ns`: uma troca que preserve os dois (cópia com `mtime` restaurado)
+    serve a janela antiga; a aprovação e a full conferem o SHA-256 do conteúdo, então só a revisão em cache é afetada;
+    trocar por hash do conteúdo (arquivos de até 16 MiB) se esse caso aparecer.
     ponytail: os rótulos do grafo levam o índice do segmento e da camada (`textlayerN`, `vgridN`), então inserir
     ou remover camada ou segmento antes de uma janela refaz as janelas que mostram o que vem depois dele, mesmo
     sem mudar um pixel; é o lado seguro (refazer a mais, nunca servir errado), normalizar os rótulos se a edição
@@ -744,6 +955,10 @@ def review_window_key(workdir: str | Path, document: Mapping[str, Any], validati
                         if isinstance(path, str)),
         "output": review_video_output_arguments(seed),
     }
+    luts = sorted(_file_identity(path) for path in validation.get("_resolved_lut_files", {}).values()
+                  if isinstance(path, str))
+    if luts:
+        material["luts"] = luts
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode("ascii")).hexdigest()
 
@@ -769,7 +984,7 @@ def review_audio_key(workdir: str | Path, document: Mapping[str, Any], validatio
     não de uma lista paralela do que o áudio usa, mas sobre um plano-esqueleto: o grafo real recorta cada fonte em janelas de
     decode planejadas com TODOS os usos dela (inclusive os de vídeo, que mudam o índice `[N:a]` das entradas sem mudar uma amostra
     do áudio, o que `tests/test_decode_windows.py` prova), então cada segmento mantém só o seu áudio e o vídeo vira um recorte fixo
-    de uma fonte que nenhuma trilha lê, e as camadas somem. Entram na chave o grafo assim obtido, a identidade (caminho, tamanho e
+    de uma fonte que nenhuma trilha lê, e as camadas somem; as trilhas de `audio_tracks` (phase 17) ficam no esqueleto, então mudar qualquer campo audível de uma trilha troca a chave e o `.gain`, e plano sem trilhas mantém a chave de antes (`REVIEW_AUDIO_KEY_VERSION` não sobe). Com `audio_processing.ducking` (phase 19) a curva sai no grafo da trilha `music` a partir da fala carregada (`validation["_ducking_speech"]`, que a interface e a CLI põem antes de pedir a chave), então mudar um campo do ducking ou refazer a análise de uma fonte de voz com outra fala troca a chave e o `.gain`; a chave do VÍDEO (`review_window_key`) não muda, porque o vídeo ao vivo deixa as trilhas fora (`_without_audio`); sem ducking a chave é a de antes. Entram na chave o grafo assim obtido, a identidade (caminho, tamanho e
     `mtime_ns`) de cada fonte de áudio que ele abre, os argumentos do encoder e `REVIEW_AUDIO_KEY_VERSION`.
 
     O áudio começa na origem (instante 0) e não depende de resolução, taxa de quadros nem do cursor: é o mesmo em toda sessão.
@@ -829,7 +1044,8 @@ def prepare_review_audio(workdir: str | Path, document: Mapping[str, Any],
     rate = review_frame_rate(document, validation)
     first_frame = review_frame_index(start_s, duration, rate)
     start = float(first_frame / rate)
-    graph = build_review_audio_graph(document, validation, start, audio_gain_db)
+    # Executa o grafo em blocos (`batched_audio_inputs`): mesmo PCM, a chave do áudio segue o grafo de sempre.
+    graph = batched_audio_inputs(build_review_audio_graph(document, validation, start, audio_gain_db))
     return LiveRender(graph=graph, source_records=tuple(validation["sources"]), resolution="full",
                       width=0, height=0, frame_rate=float(rate), start_s=start,
                       duration_s=duration - start, proxy_sources=(), frame_rate_ratio=rate)
@@ -844,18 +1060,27 @@ def prepare_live(
     *,
     audio: bool = True,
     audio_gain_db: float | None = None,
+    frames: int | None = None,
 ) -> LiveRender:
     """Monta o grafo da montagem de T ao fim na resolução pedida, com as entradas certas.
 
     `full` lê sempre os originais; as frações leem o proxy válido de cada fonte de vídeo, como
     `render preview --proxy auto` (`preview._select_proxies`), e o original nas demais. `audio=False`
     (scrub) dispensa o áudio. O T é colado na grade de quadros (`snap_start`) e vira `start_s`.
+
+    `frames` limita o grafo aos quadros de saída que o chamador vai ler (o quadro do scrub e o lote de
+    `extract frames --timeline`): a janela termina `frames` quadros depois de T mais `FRAME_WINDOW_SLACK` quadros, e
+    só os segmentos, camadas, trilhas e fontes que a cruzam entram no grafo. Sem isso o grafo ia de T ao fim do plano e
+    um quadro do S04E52 (17 min, 236 segmentos, 26 camadas) levava de 30 a 83 s (2026-11-29).
     """
 
     width, height = live_canvas(validation, resolution)
     duration = float(validation["timeline"]["duration_seconds"])
     frame_rate = output_frame_rate(document, validation)
     start = snap_start(start_s, duration, frame_rate)
+    end = None
+    if frames is not None:
+        end = min(duration, start + (frames + FRAME_WINDOW_SLACK) / frame_rate)
     root = validate_workdir(workdir)
     read_paths: Mapping[str, Path] = {}
     if resolution != "full":
@@ -866,7 +1091,7 @@ def prepare_live(
         canvas_width=width,
         canvas_height=height,
         windows=True,
-        time_window=TimeWindow(start),
+        time_window=TimeWindow(start, end),
         audio_gain_db=audio_gain_db,
     )
     # Só o `-i` troca: grafo, canvas e taxa seguem os metadados do original validado.
@@ -882,7 +1107,7 @@ def prepare_live(
         height=height,
         frame_rate=frame_rate,
         start_s=start,
-        duration_s=round(duration - start, 6),
+        duration_s=round((end if end is not None else duration) - start, 6),
         proxy_sources=tuple(
             source_id for source_id in dict.fromkeys(graph.input_source_ids) if source_id in read_paths
         ),
@@ -957,7 +1182,8 @@ def review_decode_accel(render: LiveRender, *, gpu: bool) -> str:
     - H.264 de 10 bits (High 10), em qualquer resolução: `cpu`. A allowlist de fontes aceita H.264 em qualquer formato de
       pixel, e a regra é o NVDEC só onde a igualdade está provada: não há prova para ele (um experimento isolado não viu
       diferença em `full` e em `1/2`, o que não cobre outras resoluções nem outro driver), então vale o caminho sem risco.
-      Um codec fora de `h264` e `hevc` também fica na CPU.
+      Um codec fora de `h264` e `hevc` também fica na CPU, como o ProRes com alfa das camadas (MEDIA-02): a janela
+      que lê uma dessas camadas decodifica tudo pela CPU.
 
     `gpu` é um pedido: `live_arguments` ainda o recusa acima de `GPU_MAX_VIDEO_INPUTS` entradas de vídeo, e quem o
     pede volta à CPU se o FFmpeg falhar.
@@ -1094,9 +1320,157 @@ def extract_frame(
 ) -> bytes:
     """Extrai o quadro composto de `start_s` (função 2 da T1), como JPEG, pelo mesmo grafo do stream.
 
-    Serve ao scrub: é o primeiro quadro do grafo de T ao fim, idêntico ao primeiro quadro do stream
+    Serve ao scrub: é o primeiro quadro do grafo aberto em T (limitado aos quadros pedidos, `frames=1`), idêntico ao primeiro quadro do stream
     antes de qualquer encoder com perda. Falha com `FRAME_FAILED`, sem stderr nem caminho na mensagem.
     """
+
+    live = prepare_live(workdir, document, validation, start_s, resolution, audio=False, frames=1)
+    return _composed_frame(workdir, live, frame_output_arguments(live), b"\xff\xd8")
+
+
+TIMELINE_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def timeline_png_arguments(live: LiveRender) -> list[str]:
+    """Saída do quadro de auditoria: o primeiro quadro do grafo como PNG RGB de 8 bits no stdout, sem perda.
+
+    Mesmo formato de pixel de `analysis.frames.FRAME_PIXEL_FORMAT`, para o quadro da montagem e o da fonte
+    serem comparáveis na auditoria.
+    """
+
+    return ["-map", f"[{live.graph.video_label}]", "-frames:v", "1", "-an",
+            "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1"]
+
+
+def extract_timeline_png(
+    workdir: str | Path,
+    document: Mapping[str, Any],
+    validation: Mapping[str, Any],
+    start_s: float,
+) -> tuple[float, bytes]:
+    """Quadro composto da montagem em `start_s`, no canvas da full e lido dos originais, como PNG.
+
+    É o quadro que `extract frames --timeline` publica para a auditoria do agente no lugar dos quadros de uma
+    `preview.mp4` exportada: o mesmo grafo do scrub da interface e da full (UI-01) em resolução `full`, então texto,
+    `reframe`, camadas, legendas, acabamento e cor saem como na full. Devolve o instante efetivo (o pedido colado na
+    grade de quadros por `snap_start`) e o PNG. Falha com `FRAME_FAILED`, sem stderr nem caminho na mensagem.
+    """
+
+    live = prepare_live(workdir, document, validation, start_s, "full", audio=False, frames=1)
+    return live.start_s, _composed_frame(workdir, live, timeline_png_arguments(live), TIMELINE_PNG_SIGNATURE)
+
+
+TIMELINE_BATCH_SPAN_S = 10.0
+"""Distância máxima, na timeline, entre o primeiro e o último instante de um grupo de `extract_timeline_pngs` (2.18.0).
+
+Instantes até essa distância do primeiro do grupo saem de um único FFmpeg, aberto no primeiro: o processo, a abertura das
+fontes e a montagem do grafo deixam de ser pagos por quadro (medido: 10 quadros a 1 s um do outro, fonte 4K sintética,
+de 3,65 s para 0,83 s, com os pixels iguais). Acima dela decodificar o trecho entre os dois custaria mais que abrir outro
+processo, que faz o seek direto."""
+TIMELINE_BATCH_TIMEOUT_S = 120.0
+"""Prazo do FFmpeg de um grupo: decodifica até `TIMELINE_BATCH_SPAN_S` da montagem em resolução `full`."""
+
+
+def extract_timeline_pngs(
+    workdir: str | Path,
+    document: Mapping[str, Any],
+    validation: Mapping[str, Any],
+    starts: Sequence[float],
+) -> list[tuple[float, bytes]]:
+    """Quadros compostos da montagem nos instantes pedidos, como `extract_timeline_png`, em lote; na ordem de `starts`.
+
+    Cada instante é colado na grade (`snap_start`); os efetivos distintos são agrupados em ordem, um grupo por janela de
+    `TIMELINE_BATCH_SPAN_S` a partir do primeiro dele, e cada grupo é um FFmpeg só: o grafo do scrub aberto no primeiro
+    instante, com `select` pelos índices dos quadros na grade. É o mesmo grafo que o quadro único abriria em cada instante
+    (UI-01: o grafo a partir de T dá os quadros da full), então o PNG é o mesmo, pixel a pixel
+    (`tests/test_timeline_frames.py`). Instante repetido reaproveita o PNG; grupo de um instante usa o caminho do
+    quadro único.
+
+    O `select` por índice só vale quando o grafo emite um quadro por passo da grade de saída, o que exige que toda fonte
+    de vídeo do trecho tenha a taxa da saída (`_uniform_rate`). Com uma fonte de outra taxa no trecho (Pexels a 50 ou 60
+    qps numa montagem a 29,97, S04E52) o índice escorregava e o lote devolvia o quadro de outro instante; esse grupo sai
+    pelo quadro único, instante por instante, que é o mesmo grafo e agora custa perto de 1 s (`prepare_live(frames=...)`).
+    """
+
+    duration = float(validation["timeline"]["duration_seconds"])
+    rate = output_frame_rate(document, validation)
+    effective = [snap_start(start, duration, rate) for start in starts]
+    groups: list[list[float]] = []
+    for instant in sorted(set(effective)):
+        if groups and instant - groups[-1][0] <= TIMELINE_BATCH_SPAN_S:
+            groups[-1].append(instant)
+        else:
+            groups.append([instant])
+    images: dict[float, bytes] = {}
+    for group in list(groups):
+        if len(group) > 1 and not _uniform_rate(document, validation, group[0], group[-1] + (FRAME_WINDOW_SLACK + 1) / rate):
+            groups.remove(group)
+            groups.extend([instant] for instant in group)
+    for group in groups:
+        span = round(group[-1] * rate) - round(group[0] * rate) + 1
+        live = prepare_live(workdir, document, validation, group[0], "full", audio=False, frames=span)
+        if len(group) == 1:
+            images[group[0]] = _composed_frame(workdir, live, timeline_png_arguments(live), TIMELINE_PNG_SIGNATURE)
+            continue
+        base = round(live.start_s * rate)
+        picks = "+".join(f"eq(n\\,{round(instant * rate) - base})" for instant in group)
+        picked = replace(live, graph=replace(
+            live.graph, filter_complex=f"{live.graph.filter_complex};[{live.graph.video_label}]select='{picks}'[vpick]",
+            video_label="vpick",
+        ))
+        output = ["-map", "[vpick]", "-an", "-fps_mode", "passthrough", "-frames:v", str(len(group)),
+                  "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1"]
+        pngs = _split_png_stream(_run_composed(workdir, picked, output, TIMELINE_BATCH_TIMEOUT_S))
+        if len(pngs) != len(group):
+            raise _error("FRAME_FAILED", "Não foi possível extrair este quadro.", EXIT_CODES["OPERATION"])
+        images.update(zip(group, pngs))
+    return [(instant, images[instant]) for instant in effective]
+
+
+def _uniform_rate(document: Mapping[str, Any], validation: Mapping[str, Any], start_s: float, end_s: float) -> bool:
+    """Toda fonte de vídeo que aparece em `[start_s, end_s)` (segmento ou camada de vídeo) tem a taxa da saída.
+
+    É a condição do `select` por índice do lote (`extract_timeline_pngs`): fonte sem taxa conhecida conta como diferente.
+    """
+
+    expected = review_frame_rate(document, validation)
+    rates = validation.get("_video_frame_rates", {})
+    used = [str(document["segments"][index]["video"]["source_id"])
+            for index, item in enumerate(validation["timeline"]["segments"])
+            if float(item["start_s"]) < end_s and float(item["end_s"]) > start_s]
+    used += [str(layer["source_id"]) for layer in document["layers"]
+             if layer["type"] == "video" and float(layer["start_s"]) < end_s and float(layer["end_s"]) > start_s]
+    return all(rates.get(source_id, (None, False))[0] == expected for source_id in used)
+
+
+def _split_png_stream(data: bytes) -> list[bytes]:
+    """Separa PNGs concatenados pelos chunks de cada um (tamanho, tipo, dados e CRC) até o `IEND`.
+
+    Não procura a assinatura no meio dos bytes, que poderia aparecer dentro dos dados comprimidos. Fluxo truncado ou fora
+    do formato devolve só os PNGs inteiros lidos até ali, e quem chama confere a contagem.
+    """
+
+    images: list[bytes] = []
+    position = 0
+    while data.startswith(TIMELINE_PNG_SIGNATURE, position):
+        cursor = position + len(TIMELINE_PNG_SIGNATURE)
+        ended = False
+        while cursor + 8 <= len(data):
+            length = int.from_bytes(data[cursor:cursor + 4], "big")
+            chunk = data[cursor + 4:cursor + 8]
+            cursor += 12 + length
+            if chunk == b"IEND":
+                ended = True
+                break
+        if not ended or cursor > len(data):
+            return images
+        images.append(data[position:cursor])
+        position = cursor
+    return images
+
+
+def _run_composed(workdir: str | Path, live: LiveRender, output_arguments: Sequence[str], timeout_s: float) -> bytes:
+    """Roda o FFmpeg do grafo preparado com a saída dada e devolve o stdout; falha é `FRAME_FAILED` sem stderr nem caminho."""
 
     failure = _error("FRAME_FAILED", "Não foi possível extrair este quadro.", EXIT_CODES["OPERATION"])
     executable = dependencies.resolve_executable("ffmpeg")
@@ -1104,22 +1478,30 @@ def extract_frame(
         raise _error(
             "DEPENDENCY_MISSING", "FFmpeg não está disponível localmente.", EXIT_CODES["DEPENDENCY"]
         )
-    live = prepare_live(workdir, document, validation, start_s, resolution, audio=False)
     with filter_script(workdir, live) as script:
-        arguments = live_arguments(live, script, frame_output_arguments(live))
+        arguments = live_arguments(live, script, output_arguments)
         try:
             result = subprocess.run(
                 [str(executable), *arguments],
                 capture_output=True,
                 check=False,
                 shell=False,
-                timeout=SCRUB_TIMEOUT_S,
+                timeout=timeout_s,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise failure from error
-    if result.returncode != 0 or not result.stdout.startswith(b"\xff\xd8"):
+    if result.returncode != 0:
         raise failure
     return result.stdout
+
+
+def _composed_frame(workdir: str | Path, live: LiveRender, output_arguments: Sequence[str], signature: bytes) -> bytes:
+    """Roda o FFmpeg de um quadro do grafo preparado e confere a assinatura da imagem; fonte única do scrub e da auditoria."""
+
+    image = _run_composed(workdir, live, output_arguments, SCRUB_TIMEOUT_S)
+    if not image.startswith(signature):
+        raise _error("FRAME_FAILED", "Não foi possível extrair este quadro.", EXIT_CODES["OPERATION"])
+    return image
 
 
 # --- Fonte inteira (phase 7, T5) ------------------------------------------------------------------
@@ -1178,8 +1560,8 @@ def source_canvas(record: Mapping[str, Any], resolution: str) -> tuple[int, int]
 
     Mantém a proporção da fonte (nada é cortado nem ganha barras) e vale igual com o original ou o proxy
     (o proxy cabe em 1280x720 e é ampliado quando a fração pede mais, sem mudar o tamanho do stream).
-    ponytail: a rotação gravada no metadado da fonte (celular na vertical) não é lida, o produto inteiro
-    parte das dimensões codificadas, tratar a rotação em `media.py` quando uma fonte real chegar rodada.
+    A largura e a altura do registro já são as exibidas (`media.py` troca as duas numa fonte girada em 90 ou 270 graus,
+    que o decode do FFmpeg gira), então o vídeo de celular em pé sai em pé, sem distorção.
     """
 
     divisor = _resolution_divisor(resolution)

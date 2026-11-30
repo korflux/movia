@@ -165,7 +165,13 @@ class CaptionsPlanTests(unittest.TestCase):
                              ("shadow", {"offset_x_px": 101, "offset_y_px": 0, "blur_px": 0}),
                              ("shadow", {"offset_x_px": 0, "offset_y_px": 0, "blur_px": 51}),
                              ("shadow", {"offset_x_px": 0, "offset_y_px": 0, "blur_px": 0, "opacity": 2}),
-                             ("outline", {"width_px": 0}), ("outline", {"width_px": 2, "color": "MARCADOR"})]:
+                             ("outline", {"width_px": 0}), ("outline", {"width_px": 2, "color": "MARCADOR"}),
+                             ("box", True), ("box", None), ("box", []), ("box", {"radius_px": "MARCADOR"}),
+                             ("box", {"MARCADOR": 4}), ("box", {"opacity": -0.01}), ("box", {"opacity": 1.01}),
+                             ("box", {"opacity": "MARCADOR"}), ("box", {"padding_px": -1}),
+                             ("box", {"padding_px": 101}), ("box", {"padding_px": 2.5}),
+                             ("box", {"padding_px": "MARCADOR"}), ("box", {"color": "#FFF"}),
+                             ("box", {"color": "MARCADOR"}), ("box", {"color": "#GG0000"})]:
             mutations.append((f"style {field} {value!r}", lambda p, f=field, v=value: p["captions"]["style"].update({f: v})))
         mutations += [(f"missing {field}", lambda p, f=field: p["captions"]["style"].pop(f)) for field in ("font", "size_px", "color")]
         for name, mutate in mutations:
@@ -179,6 +185,27 @@ class CaptionsPlanTests(unittest.TestCase):
                     self.assertEqual(raised.exception.code, "PLAN_INVALID")
                     self.assertNotIn("MARCADOR", raised.exception.message)
                     inspect.assert_not_called()
+
+    def test_a1_a2_style_box_takes_defaults_and_accepts_the_boundaries(self) -> None:
+        """A1 e A2: `captions.style.box: {}` vale `#000000`, opacidade 1 e folga 10; extremos e `#1A2B3C` são aceitos."""
+        plan = self.plan()
+        plan["captions"]["style"]["box"] = {}
+        write_plan(self.root, plan)
+        _, private = load_validated_plan(self.root)
+        self.assertEqual(private["_captions"]["style"]["box"], {"color": "#000000", "opacity": 1.0, "padding_px": 10})
+        for given, expected in [({"opacity": 0}, {"opacity": 0.0}), ({"opacity": 1}, {"opacity": 1.0}),
+                                ({"opacity": 0.5}, {"opacity": 0.5}), ({"padding_px": 0}, {"padding_px": 0}),
+                                ({"padding_px": 100}, {"padding_px": 100}), ({"color": "#1A2B3C"}, {"color": "#1A2B3C"})]:
+            with self.subTest(box=given):
+                plan["captions"]["style"]["box"] = given
+                write_plan(self.root, plan)
+                _, private = load_validated_plan(self.root)
+                self.assertEqual(private["_captions"]["style"]["box"],
+                                 {"color": "#000000", "opacity": 1.0, "padding_px": 10, **expected})
+        del plan["captions"]["style"]["box"]
+        write_plan(self.root, plan)
+        _, private = load_validated_plan(self.root)
+        self.assertNotIn("box", private["_captions"]["style"])
 
     def test_source_timeline_refusals_and_overlap_tolerance(self) -> None:
         """Fonte, duração e sobreposição usam metadados reais e tolerância fechada de 1 ms."""

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 
-CLI_VERSION = "2.8.0"
+CLI_VERSION = "2.24.0"
 SCHEMA_VERSION = 1
 
 EXIT_CODES = {

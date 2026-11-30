@@ -16,12 +16,20 @@ from .contracts import CLI_VERSION, EXIT_CODES, CliError
 # `APPROVAL_FIELDS` e `SOURCE_APPROVAL_FIELDS` são a allowlist estrutural que `verify_approval` aplica ao
 # registro; o inventário a lê daqui para nunca divergir do que a full de fato aceita.
 from .integrity.approval import (
+    APPROVAL_BINDING_FIELDS,
+    APPROVAL_BINDING_SCHEMA_VERSION,
     APPROVAL_FIELDS,
+    FONT_APPROVAL_FIELDS,
+    LUT_APPROVAL_FIELDS,
     SOURCE_APPROVAL_FIELDS,
     APPROVAL_SCHEMA_VERSION,
     MAX_APPROVAL_BYTES,
 )
 from .media import (
+    ALPHA_LAYER_EXTENSIONS,
+    ALPHA_LAYER_PIXEL_FORMATS,
+    ALPHA_LAYER_PRORES_PROFILES,
+    ALPHA_LAYER_VIDEO_CODECS,
     HEVC_PIXEL_FORMATS,
     HEVC_PROFILES,
     IGNORED_STREAM_CODEC_TYPES,
@@ -40,6 +48,26 @@ from .media import (
 )
 from .plan.schema import (
     ASPECT_RATIOS,
+    BOX_FIELDS,
+    BOX_MODES,
+    DEFAULT_BOX_MODE,
+    BOX_OPACITY_MAX,
+    BOX_OPACITY_MIN,
+    BOX_PADDING_MAX,
+    BOX_PADDING_MIN,
+    DEFAULT_BOX_COLOR,
+    DEFAULT_BOX_OPACITY,
+    DEFAULT_BOX_PADDING_PX,
+    AUDIO_TRACK_FIELDS,
+    AUDIO_TRACK_GAIN_MAX_DB,
+    AUDIO_TRACK_GAIN_MIN_DB,
+    AUDIO_TRACK_ROLES,
+    GAIN_POINT_FIELDS,
+    MAX_AUDIO_TRACK_GAIN_POINTS,
+    DUCKING_DEFAULTS,
+    DUCKING_FIELDS,
+    DUCKING_RANGES,
+    MAX_AUDIO_TRACKS,
     CUT_TYPES,
     DEFAULT_MAX_FULL_WIDTH,
     DEFAULT_OUTLINE_COLOR,
@@ -88,8 +116,14 @@ from .plan.schema import (
     VIGNETTE_MAX_ANGLE_RAD,
     VIGNETTE_MIN,
 )
+from .analysis.audio import SILENCE_MIN_DURATION_SECONDS, SILENCE_THRESHOLD_DBFS
+from . import normalize as source_normalize
+from .plan import filters as plan_filters
 from .plan.validation import (
     FONT_FILE_EXTENSIONS,
+    HDR_NOT_TONEMAPPED,
+    SOURCE_VFR,
+    MAX_DUCKING_SPEECH_RUNS,
     MAX_LAYERS,
     MAX_PLAN_BYTES,
     MAX_SEGMENTS,
@@ -122,7 +156,11 @@ from .render.preview import (
     QUALITY_CHOICES,
     QUALITY_PRESETS,
 )
+from .render.subtitles import SUBTITLE_FORMATS
 from .render.proxy import (
+    PROXY_ALPHA_ENCODER,
+    PROXY_ALPHA_PIXEL_FORMAT,
+    PROXY_ALPHA_PROFILE,
     PROXY_CRF,
     PROXY_GOP,
     PROXY_GPU_CQ,
@@ -403,7 +441,7 @@ def _plan_selection_capabilities() -> dict[str, Any]:
 
     return {
         "flag": "--plan",
-        "commands": ["plan validate", "approve", "render preview", "render full", "proxy build"],
+        "commands": ["plan validate", "approve", "render preview", "render full", "render captions", "proxy build"],
         "optional": ["workdir", "plan"],
         "default": "plan.json",
         "location": f"{PLANS_DIRECTORY}/<name>/plan.json",
@@ -419,8 +457,16 @@ def _plan_selection_capabilities() -> dict[str, Any]:
     }
 
 
+_APPROVE_ENVELOPE_FIELDS = ("artifact_path", "relative_artifact_path", "approved_at", "plan_sha256", "sources")
+"""Campos de `data` do `approve` sem vínculos; o registro v3 (texto ou cor) soma `fonts` e `luts`."""
+
+
 def _approval_capabilities(status: str) -> dict[str, Any]:
-    """Descreve a aprovação v2 (phase 7): plano e fontes, sem preview, pela CLI ou pelo botão da interface.
+    """Descreve a aprovação (phase 7): plano e fontes, sem preview, pela CLI ou pelo botão da interface.
+
+    `schema_version` e `record_fields` são os do registro v2 (plano sem texto nem cor ativa, o da 2.13.0). `binding` descreve
+    o registro v3 da phase 21, só de plano com texto, LUT, look ou fonte de vídeo em faixa cheia: soma o SHA-256 de cada fonte
+    tipográfica (`fonts`) e de cada `.cube` (`luts`); um registro v2 de plano que exige a v3 é `APPROVAL_STALE`, uma vez.
 
     Lê a versão e a allowlist estrutural de `integrity/approval.py` (as mesmas de `verify_approval`).
     O registro v1 (que vinculava `preview_sha256`) é obsoleto: a versão atual o recusa com
@@ -440,15 +486,18 @@ def _approval_capabilities(status: str) -> dict[str, Any]:
         "source_fields": sorted(SOURCE_APPROVAL_FIELDS),
         "max_record_bytes": MAX_APPROVAL_BYTES,
         "binds": ["plan_sha256", "sources"],
+        "binding": {
+            "schema_version": APPROVAL_BINDING_SCHEMA_VERSION,
+            "record_fields": sorted(APPROVAL_BINDING_FIELDS),
+            "font_fields": sorted(FONT_APPROVAL_FIELDS),
+            "lut_fields": sorted(LUT_APPROVAL_FIELDS),
+            "binds": ["fonts", "luts"],
+            "envelope_fields": sorted([*_APPROVE_ENVELOPE_FIELDS, "fonts", "luts"]),
+            "applies_when": ["text_layer", "captions", "input_lut", "look", "full_range_source"],
+        },
         "requires_preview": False,
         "preview_sha256": "removed",
-        "envelope_fields": [
-            "artifact_path",
-            "relative_artifact_path",
-            "approved_at",
-            "plan_sha256",
-            "sources",
-        ],
+        "envelope_fields": list(_APPROVE_ENVELOPE_FIELDS),
         "channels": ["cli", "ui"],
         "release_gate": {
             "operation": "render_full",
@@ -600,9 +649,21 @@ def _ui_capabilities(status: str, requires: list[str]) -> dict[str, Any]:
                 "clean_waits_s": 0,
             },
         },
-        # Só leitura editorial: aprovação e derivados descartáveis são descritos separadamente.
-        "read_only": True,
-        "writes": ["approval.json"],
+        # Escrita editorial: a aprovação e, desde a 2.20.0 (P7), só o texto de uma legenda do plano exibido; derivados
+        # descartáveis são descritos em `review`. O agente relê o `plan.json` antes de editá-lo, porque o humano pode ter
+        # corrigido uma legenda na revisão (o hash do plano muda e a aprovação fica desatualizada).
+        "read_only": False,
+        "writes": ["approval.json", "plan.json"],
+        "caption_edit": {
+            "route": "/api/captions/text",
+            "writes_only": "captions.items[].text of the displayed plan",
+            "requires_shown_plan_sha256": True,
+            "max_text_chars": caption_schema.MAX_CAPTION_TEXT_CHARS,
+            "conflict": "PLAN_CHANGED",
+            "atomic": True,
+            "invalidates_approval": True,
+            "agent_must_reread_plan": True,
+        },
         "resolutions": {
             "allowed": list(RESOLUTIONS),
             "divisors": dict(RESOLUTION_DIVISORS),
@@ -747,7 +808,10 @@ def _ui_capabilities(status: str, requires: list[str]) -> dict[str, Any]:
                     "route": "/api/review/status",
                     "method": "GET",
                     "query": ["lease", "frame"],
-                    "returns": ["resolution", "total", "ready", "ranges", "preparing"],
+                    # `measuring` (phase 15) e `measuring_progress` (S4, 2.22.0: 0 a 1 enquanto mede, nulo fora disso);
+                    # `gain_provisional` e `audio_gain_db` (UI-04, 2.23.0: o áudio já sai com a estimativa e o ganho que leva).
+                    "returns": ["resolution", "total", "ready", "ranges", "preparing", "measuring", "measuring_progress",
+                                "gain_provisional", "audio_gain_db"],
                     "ranges": "frames_first_inclusive_end_exclusive",
                     "browser_polls": "while_preparing_and_on_every_seek",
                     "creates_derivatives": False,
@@ -786,6 +850,9 @@ def _ui_capabilities(status: str, requires: list[str]) -> dict[str, Any]:
                     "cq": PROXY_GPU_CQ,
                     "fallback": "libx264",
                     "parallel": {"gpu": AUTO_PROXY_PARALLEL_GPU, "cpu": AUTO_PROXY_PARALLEL_CPU},
+                    # MEDIA-02 (2.24.0): fonte com alfa ganha proxy ProRes 4444 com alfa, só pela CPU.
+                    "alpha": {"encoder": PROXY_ALPHA_ENCODER, "profile": PROXY_ALPHA_PROFILE,
+                              "pixel_format": PROXY_ALPHA_PIXEL_FORMAT, "decode": "cpu"},
                 },
                 "legacy_stream_and_frame": "cpu",
                 "proxy_build_command": "cpu",
@@ -962,6 +1029,64 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
                 "ponytail: confere a fonte por tamanho e duração, sem SHA-256, calcular o hash se uma regravação de mesmo tamanho e duração aparecer",
             ],
         },
+        # Porta de entrada permissiva (MEDIA-03): qualquer mídia que o FFmpeg decodifique vira uma fonte do contrato em
+        # `sources/derived/`; os valores vêm de `normalize.py`.
+        "source_normalize": {
+            **_operation(
+                ffmpeg["status"],
+                ["ffmpeg", "ffprobe", "libx264", "libx265", "prores_ks", "aac"],
+                "converte vídeo, áudio ou imagem de qualquer formato decodificável numa fonte aceita pelo plano",
+            ),
+            "command": "source normalize",
+            "required": ["workdir", "input"],
+            "optional": ["source_id", "audio_stream"],
+            "output": f"{source_normalize.DERIVED_DIRECTORY.as_posix()}/<source-id>.<mp4|mov|wav|png>",
+            "recipe": f"{source_normalize.DERIVED_DIRECTORY.as_posix()}/<source-id>{source_normalize.RECIPE_SUFFIX}",
+            "video": {"8_bit": "h264 crf 12 yuv420p", "10_bit": "hevc main10 crf 12 yuv420p10le",
+                      "alpha": "prores 4444 yuva444p10le .mov"},
+            "audio": {"with_video": f"aac {source_normalize.AUDIO_BITRATE} 48 kHz", "audio_only": "wav pcm_s16le 48 kHz"},
+            "image": "png rgb24 or rgba",
+            "applies": ["display rotation", "constant frame rate", "square pixels", "tv range", "color tags kept"],
+            "refused_demuxers": sorted(source_normalize.REFUSED_DEMUXERS),
+            "protocols": [source_normalize.PROTOCOL_WHITELIST],
+            "original_untouched": True,
+            "limitations": [
+                "ponytail: só CPU (libx264, libx265, prores_ks); usar NVENC quando normalizar fonte longa em 4K pesar no fluxo",
+                "HDR continua HDR: o tone mapping é do render (profile.hdr_tonemap)",
+            ],
+        },
+        # Filtro FFmpeg livre do plano (PLAN-03): os quatro campos, a regra fechada e as invariantes, de `plan/filters.py`.
+        "plan_filter": {
+            **_operation("available", [], "cadeia linear de filtros FFmpeg em quatro pontos do plano, igual na full, na preview e na revisão"),
+            "fields": ["segments[].video.filter", "segments[].audio.filter", "profile.filter", "audio_processing.filter"],
+            "max_chars": plan_filters.FILTER_MAX_CHARS,
+            "classified_ffmpeg_version": plan_filters.FFMPEG_CLASSIFIED_VERSION,
+            "video_filters": sorted(plan_filters.VIDEO_FILTERS),
+            "audio_filters": sorted(plan_filters.AUDIO_FILTERS),
+            "refused": {
+                "io": sorted(plan_filters.IO_FILTERS),
+                "timing": sorted(plan_filters.TIMING_FILTERS),
+                "hardware": sorted(plan_filters.HARDWARE_FILTERS),
+                "characters": sorted(plan_filters.FILTER_FORBIDDEN_CHARACTERS),
+                "option_keys_containing": plan_filters.FILE_KEY_MARKER,
+                "positional_in": sorted(plan_filters.FILE_OPTIONS),
+            },
+            "invariants": {
+                "video": "scale cover to canvas, setsar=1, format=yuv420p",
+                "audio": "aresample 48 kHz, stereo",
+            },
+            "order": {
+                "segments[].video.filter": "end of the segment branch, before concat",
+                "segments[].audio.filter": "after the group tracks are summed, before the crossfade fades",
+                "profile.filter": "after letterbox, grain and vignette, below layers and captions",
+                "audio_processing.filter": "on the global mix, before normalization and limiter",
+            },
+            "errors": ["PLAN_INVALID"],
+            "limitations": [
+                "ponytail: valores em pixel não são escalados na preview nem nas frações",
+                "ponytail: expressões de tempo ou de quadro e filtros com estado recomeçam no instante T da revisão; a full é a referência",
+            ],
+        },
         "analyze_transcribe": _operation(
             transcribe_status,
             ["faster-whisper", "ctranslate2", "modelo local"],
@@ -972,11 +1097,24 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
             ["ffmpeg", "ffprobe"],
             "FFmpeg e FFprobe são necessários para analisar áudio",
         ),
-        "extract_frames": _operation(
-            ffmpeg["status"],
-            ["ffmpeg", "ffprobe"],
-            "FFmpeg e FFprobe são necessários para extrair frames",
-        ),
+        # Duas origens (2.15.0): `--input` (arquivo) ou `--timeline` (a montagem do plano, no lugar da preview na auditoria).
+        "extract_frames": {
+            **_operation(
+                ffmpeg["status"],
+                ["ffmpeg", "ffprobe"],
+                "FFmpeg e FFprobe são necessários para extrair frames",
+            ),
+            "origins": ["input", "timeline"],
+            "timeline": {
+                "flag": "--timeline",
+                "plan_flag": "--plan",
+                "canvas": "full",
+                "reads": "originais",
+                "default_source_id": ["timeline", "timeline-<plano>"],
+                "requires_preview": False,
+                "requires_approval": False,
+            },
+        },
         "plan_validate": _operation(
             ffprobe_status,
             ["ffprobe"],
@@ -999,6 +1137,56 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
             render_requires,
             "renderização final condicionada à aprovação v2 vigente (plano e fontes), sem olhar a preview",
         ),
+        # Exportação das legendas do plano aprovado (phase 20): só texto, sem FFmpeg; a validação lê as fontes por FFprobe.
+        "render_captions": {
+            **_operation(
+                ffprobe_status,
+                ["ffprobe"],
+                "exporta as legendas posicionadas do plano aprovado em SRT ou VTT, sem renderizar mídia",
+            ),
+            "command": "render captions",
+            "required": ["format"],
+            "optional": ["workdir", "plan"],
+            "formats": list(SUBTITLE_FORMATS),
+            "files": {fmt: f"captions.{fmt}" for fmt in SUBTITLE_FORMATS},
+            "destination": "plan_directory",
+            "approval_barrier": {
+                "same_as": "render_full",
+                "required": "APPROVAL_REQUIRED",
+                "stale": "APPROVAL_STALE",
+            },
+            "no_captions_error": "CAPTIONS_REQUIRED",
+            "errors": [
+                "ARGUMENT_INVALID",
+                "PLAN_INVALID",
+                "APPROVAL_REQUIRED",
+                "APPROVAL_STALE",
+                "CAPTIONS_REQUIRED",
+                "OUTPUT_INVALID",
+                "OUTPUT_PUBLISH_FAILED",
+            ],
+            "envelope_fields": [
+                "artifact_path",
+                "relative_artifact_path",
+                "format",
+                "cue_count",
+                "plan_sha256",
+                "warnings",
+            ],
+            "warnings": {"CAPTIONS_UNPLACED": "itens sem ocorrência na timeline ficam fora do arquivo"},
+            "publication": "atomic_replace",
+            "touches_approval": False,
+            "renders_media": False,
+            "cue_per": "occurrence",
+            "time_source": "plan_validate.captions.occurrences",
+            "time_rounding": "milliseconds_half_up",
+            "encoding": "utf-8-no-bom-lf",
+            "vtt_escapes": ["&", "<", ">"],
+            "limitations": [
+                "só as quebras de linha explícitas do texto entram; a quebra automática do grafo não",
+                "o VTT sai sem posição nem estilo",
+            ],
+        },
         "ui": _ui_capabilities(render_status, render_requires),
         "proxy_build": _operation(
             proxy_build_status,
@@ -1045,7 +1233,7 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
         },
         # Contêineres e codecs aceitos nas fontes, lidos das constantes de `media.py` que a validação
         # usa (fonte única). Fontes audiovisuais: `.mp4` e `.mov`, vídeo H.264 ou HEVC (Main e Main 10,
-        # `yuv420p` ou `yuv420p10le`) com um stream de vídeo real e no máximo um de áudio AAC. Trilhas
+        # `yuv420p`, `yuv420p10le` ou `yuvj420p`, este de faixa cheia) com um stream de vídeo real e no máximo um de áudio AAC. Trilhas
         # de dados (`tmcd`) e miniatura anexada são ignoradas; toda saída é `yuv420p` de 8 bits.
         "formats": {
             "status": "available",
@@ -1060,6 +1248,14 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
             "hevc": {
                 "profiles": list(HEVC_PROFILES),
                 "pixel_formats": list(HEVC_PIXEL_FORMATS),
+            },
+            # MEDIA-02: vídeo com transparência, só em fonte usada por camada `type: "video"`.
+            "alpha_layer": {
+                "containers": [suffix.removeprefix(".") for suffix in ALPHA_LAYER_EXTENSIONS],
+                "codecs": list(ALPHA_LAYER_VIDEO_CODECS),
+                "profiles": list(ALPHA_LAYER_PRORES_PROFILES),
+                "pixel_formats": list(ALPHA_LAYER_PIXEL_FORMATS),
+                "usage": "layer_video_only",
             },
             "output_pixel_format": OUTPUT_PIXEL_FORMAT,
             "ignored_streams": {
@@ -1104,7 +1300,7 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
                     "item_base": 1,
                     "unplaced": "items sem ocorrência após cortes e descarte de fragmentos curtos",
                 },
-                "limitations": ["sem estilo por item, animação, fundo, karaokê ou exportação SRT/VTT", "quebra de linha aproximada; conferir os quadros da preview"],
+                "limitations": ["sem estilo por item, animação ou karaokê", "quebra de linha aproximada; conferir os quadros da preview"],
             },
             "source_kinds": sorted(SOURCE_KINDS),
             "profile": {
@@ -1199,10 +1395,111 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
                 "coordinates": "normalized_source",
                 "edge": "clamp",
             },
+            # Cor (phase 21): `sources[].input_lut` (LUT de conversão da fonte, em segmento e em camada de vídeo) e
+            # `segments[].video.look` (LUT criativa com `intensity`, mistura antes e depois da LUT). Campos, extensão, limites do
+            # `.cube`, faixa e padrão da intensidade lidos de `plan/schema.py`; a ordem é faixa ou LUT de conversão, look, volta
+            # a YUV. Fonte em faixa cheia (`yuvj420p` ou `color_range` pc) é convertida para a faixa de TV, e a saída marca
+            # BT.709/tv só com cor ativa; plano sem cor tem o grafo da 2.13.0. HDR sem `input_lut` recebe tone mapping (2.17.0).
+            "color": {
+                "status": "available",
+                "input_lut": {"field": "sources[].input_lut", "applies_to": "kind video", "scope": ["segments", "layers.video"]},
+                "look": {
+                    "field": "segments[].video.look",
+                    "fields": sorted(caption_schema.LOOK_FIELDS),
+                    "defaults": dict(sorted(caption_schema.LOOK_DEFAULTS.items())),
+                    "ranges": {name: list(bounds) for name, bounds in sorted(caption_schema.LOOK_RANGES.items())},
+                },
+                "cube": {
+                    "extension": caption_schema.CUBE_EXTENSION,
+                    "max_bytes": caption_schema.CUBE_MAX_BYTES,
+                    "lut_3d_size": list(caption_schema.CUBE_SIZE_RANGE),
+                    "lut_1d": "refused",
+                    "path": "same rule as sources (relative confined to the workdir, absolute only a regular file, no links)",
+                },
+                "order": ["range_or_input_lut", "look", "yuv420p"],
+                "full_range": {"accepted": True, "hevc_pixel_formats": list(HEVC_PIXEL_FORMATS), "output_range": "tv"},
+                "output_marking": {"when": "color_active", "value": "bt709/tv"},
+                "approval": "binds the content of each .cube and typographic font (approve.binding)",
+                "source_record_fields": ["color_space", "color_transfer", "color_primaries", "color_range", "hdr", "dolby_vision"],
+                "hdr_tonemap": {
+                    "field": "profile.hdr_tonemap",
+                    "default": caption_schema.HDR_TONEMAP_DEFAULT,
+                    "operator": caption_schema.HDR_TONEMAP_OPERATOR,
+                    "reference_nits": caption_schema.HDR_TONEMAP_REFERENCE_NITS,
+                    "skipped_when": "source has input_lut",
+                    "record_field": "sources[].tonemap",
+                },
+                "warnings": {
+                    HDR_NOT_TONEMAPPED: "fonte HDR sem tone mapping (hdr_tonemap false ou input_lut) é convertida para SDR de 8 bits direto",
+                    SOURCE_VFR: "fonte com taxa de quadros provavelmente variável (r_frame_rate diferente de avg_frame_rate); converta com source normalize",
+                },
+                "warnings_in": ["plan validate", "render preview", "render full"],
+                "errors": ["PLAN_INVALID"],
+            },
+            # Trilhas de áudio com posição própria (phase 17): lista de topo opcional, fora dos segmentos. Campos, roles,
+            # tetos e faixa de ganho lidos de `plan/schema.py`. `start_s` e `end_s` são da timeline; `in_s`, os fades e o
+            # `t_s` dos pontos contam do início da trilha (fonte e trilha, respectivamente); fades e pontos são lineares
+            # (os pontos em dB) e somam ao `gain_db`. O `role` é o barramento do ducking (`plan.audio_processing.ducking`): só `music` é reduzida.
+            "audio_tracks": {
+                "status": "available",
+                "field": "audio_tracks",
+                "item_fields": sorted(AUDIO_TRACK_FIELDS),
+                "required_fields": ["end_s", "role", "source_id", "start_s"],
+                "roles": list(AUDIO_TRACK_ROLES),
+                "max_tracks": MAX_AUDIO_TRACKS,
+                "max_gain_points": MAX_AUDIO_TRACK_GAIN_POINTS,
+                "gain_db_min": AUDIO_TRACK_GAIN_MIN_DB,
+                "gain_db_max": AUDIO_TRACK_GAIN_MAX_DB,
+                "gain_point_fields": sorted(GAIN_POINT_FIELDS),
+                "time_reference": {"position": "timeline", "fades_and_gain_points": "track_start"},
+                "interpolation": {"fades": "linear", "gain_points": "linear_db"},
+                "mix": "sum_before_normalization_and_limiter",
+            },
+            # Ducking da música sob a fala (phase 19, `audio_processing.ducking`): `false` ou ausente não muda nada (plano, hash e
+            # grafo da 2.11.0); o objeto (inclusive `{}`) liga e os campos ausentes valem `defaults`. Faixas, padrões e o teto
+            # de trechos de fala lidos de `plan/schema.py`, `plan/validation.py` e `analysis/audio.py`.
+            "audio_processing": {
+                "ducking": {
+                    "status": "available",
+                    "field": "audio_processing.ducking",
+                    "accepts": ["false", "object"],
+                    "fields": sorted(DUCKING_FIELDS),
+                    "ranges": {name: list(bounds) for name, bounds in sorted(DUCKING_RANGES.items())},
+                    "defaults": dict(sorted(DUCKING_DEFAULTS.items())),
+                    "units": {"reduction_db": "dB", "attack_s": "s", "release_s": "s"},
+                    "voice": ["segments[].audio (keep, replace, mix)", "audio_tracks[].role=voice"],
+                    "reduced": ["audio_tracks[].role=music"],
+                    "not_reduced": ["audio_tracks[].role=effect", "voice"],
+                    "speech": {
+                        "source": "analysis/audio/<source_id>.json",
+                        "definition": "complement_of_silence",
+                        "silence_threshold_dbfs": SILENCE_THRESHOLD_DBFS,
+                        "silence_min_duration_s": SILENCE_MIN_DURATION_SECONDS,
+                        "max_fragments": MAX_DUCKING_SPEECH_RUNS,
+                    },
+                    "requires_analysis": "analyze audio de cada fonte de voz antes de render preview, render full e da revisão",
+                    "errors": ["ANALYSIS_REQUIRED", "ANALYSIS_STALE", "ANALYSIS_INVALID", "PLAN_INVALID"],
+                    "curve": "linear_db_ramps",
+                    "mix": "before_global_amix_then_normalization_and_limiter",
+                    "validate_reads_analysis": False,
+                },
+            },
             "cuts": {
                 "types": sorted(CUT_TYPES),
                 "max_boundaries": max_cut_boundaries,
                 "max_duration_seconds": MAX_CUT_DURATION_SECONDS,
+                # Crossfade nos cortes J e L (phase 18): campo booleano opcional, padrão `false` (sem ele o áudio, o
+                # hash e o grafo são os da 2.9.0). A duração é a do corte; a curva é equal-power (`afade curve=qsin`
+                # nos dois lados), que mantém o nível na sobreposição de fontes não correlacionadas.
+                "crossfade": {
+                    "status": "available",
+                    "field": "cuts[].crossfade",
+                    "type": "boolean",
+                    "default": False,
+                    "applies_to": sorted(CUT_TYPES),
+                    "duration": "cut_duration_s",
+                    "curve": "equal_power",
+                },
             },
             "layers": {
                 "types": sorted(LAYER_TYPES),
@@ -1211,14 +1508,14 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
                 # Estilo da camada de texto (phase 5): `layers[].shadow` e `layers[].outline`, só em
                 # `type: "text"`. Faixas, campos e padrões lidos de `plan/schema.py`; os valores em
                 # pixels são da largura da full e a preview os escala como o `size_px`. Sombra e
-                # contorno são recortados pela caixa da camada e não há caixa de fundo.
+                # contorno são recortados pela caixa da camada; a caixa de fundo (`box`, phase 20) tem
+                # a própria folga, que mantém o texto dentro da superfície.
                 "text_style": {
                     "status": "available",
                     "applies_to": ["text"],
                     "pixel_reference": "full_width",
                     "preview_scaling": "proportional_to_width",
                     "clipped_by": "layer_box",
-                    "background_box": "unsupported",
                     "shadow": {
                         "field": "layers[].shadow",
                         "fields": sorted(SHADOW_FIELDS),
@@ -1239,6 +1536,30 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
                         "width_px_min": OUTLINE_WIDTH_MIN,
                         "width_px_max": OUTLINE_WIDTH_MAX,
                         "color_default": DEFAULT_OUTLINE_COLOR,
+                    },
+                    # Caixa de fundo (phase 20): campos, faixas e padrões lidos de `plan/schema.py`. Vale na camada
+                    # `text` e em `captions.style`; uma caixa por bloco (largura da linha mais longa) ou, com
+                    # `mode: "line"` (2.17.0), uma por linha, com o texto deslocado pela folga e a quebra descontando as
+                    # duas folgas.
+                    "box": {
+                        "applies_to": ["layers[].box", "captions.style.box"],
+                        "fields": sorted(BOX_FIELDS),
+                        "required": [],
+                        "color_default": DEFAULT_BOX_COLOR,
+                        "opacity_min": BOX_OPACITY_MIN,
+                        "opacity_max": BOX_OPACITY_MAX,
+                        "opacity_default": DEFAULT_BOX_OPACITY,
+                        "padding_px_min": BOX_PADDING_MIN,
+                        "padding_px_max": BOX_PADDING_MAX,
+                        "padding_px_default": DEFAULT_BOX_PADDING_PX,
+                        "padding_px_reference": "full_width",
+                        "preview_scaling": "proportional_to_width",
+                        "draw_order": ["box", "shadow", "text"],
+                        "granularity": "block",
+                        "modes": list(BOX_MODES),
+                        "mode_default": DEFAULT_BOX_MODE,
+                        "wrap_discounts_padding": True,
+                        "limitations": ["no modo line as linhas são desenhadas uma a uma, na altura de linha do drawtext; uma linha só fica no bloco"],
                     },
                 },
             },
@@ -1383,6 +1704,8 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
             "max_audio_windows": MAX_AUDIO_WINDOWS,
             "max_segments": MAX_SEGMENTS,
             "max_layers": MAX_LAYERS,
+            "max_audio_tracks": MAX_AUDIO_TRACKS,
+            "max_audio_track_gain_points": MAX_AUDIO_TRACK_GAIN_POINTS,
             "max_cuts": max_cut_boundaries,
             "max_cut_duration_seconds": MAX_CUT_DURATION_SECONDS,
             "motion_zoom_min": MOTION_ZOOM_MIN,

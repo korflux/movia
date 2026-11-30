@@ -141,6 +141,8 @@ class InitTests(unittest.TestCase):
                 workdir / "approval.json": b'{"approval":true}',
                 workdir / "preview.mp4": b"preview",
                 workdir / "full.mp4": b"full",
+                workdir / "captions.srt": b"captions srt",
+                workdir / "captions.vtt": b"captions vtt",
                 workdir / "analysis" / "audio" / "main.json": b'{"audio":true}',
                 workdir / "frames" / "main" / "manifest.json": b'{"frames":true}',
                 workdir / "frames" / "main" / "frame-0001.png": b"png",
@@ -164,6 +166,8 @@ class InitTests(unittest.TestCase):
                     "approval.json",
                     "preview.mp4",
                     "full.mp4",
+                    "captions.srt",
+                    "captions.vtt",
                     "analysis/audio/main.json",
                     "frames/main/frame-0001.png",
                     "frames/main/manifest.json",
@@ -206,6 +210,18 @@ class InitTests(unittest.TestCase):
             invalid_managed_path = run_module("init", "--workdir", str(incompatible), "--json")
             assert_json_error(self, invalid_managed_path, "WORKDIR_INVALID", 5)
             self.assertFalse((incompatible / ".tmp").exists())
+
+    def test_exported_captions_that_are_not_regular_files_are_refused(self) -> None:
+        """`captions.srt` e `captions.vtt` (de `render captions`) seguem a regra dos outros artefatos da raiz: diretório no
+        lugar deles é `WORKDIR_INVALID`, sem nada criado (registro de 2026-11-22)."""
+
+        for name in ("captions.srt", "captions.vtt"):
+            with self.subTest(arquivo=name), workspace_tempdir() as parent:
+                workdir = parent / "job"
+                (workdir / name).mkdir(parents=True)
+                result = run_module("init", "--workdir", str(workdir), "--json")
+                assert_json_error(self, result, "WORKDIR_INVALID", 5)
+                self.assertFalse((workdir / ".tmp").exists())
 
     def test_creation_failure_rolls_back_only_new_empty_directories(self) -> None:
         """Confirma rollback limitado quando uma pasta gerenciada falha durante a criação."""

@@ -180,10 +180,12 @@ def _live_stream(workdir: Path, start_s: float, resolution: str) -> dict[str, An
     """
 
     from editor import dependencies
-    from editor.plan.validation import load_validated_plan
+    from editor.plan.validation import attach_ducking_speech, load_validated_plan
     from editor.render import live
 
     document, validation = load_validated_plan(workdir)
+    # Plano com ducking precisa da fala da análise, como a preview, a full e a revisão (registro de 2026-11-22).
+    attach_ducking_speech(Path(workdir), document, validation)
     started = time.perf_counter()
     state = live.prepare_live(workdir, document, validation, start_s, resolution)
     with live.filter_script(workdir, state) as script:

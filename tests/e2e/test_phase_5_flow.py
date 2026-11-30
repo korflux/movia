@@ -261,7 +261,8 @@ class PhaseFiveFlowTests(unittest.TestCase):
             approval_path = workdir / "approval.json"
             approval = json.loads(approval_path.read_text(encoding="utf-8"))
             self.assertEqual(approval["plan_sha256"], plan_sha256)
-            self.assertEqual(approval["schema_version"], 2)
+            # O plano tem texto: registro v3 (fontes tipográficas e `.cube` vinculados, phase 21).
+            self.assertEqual(approval["schema_version"], 3)
             self.assertNotIn("preview_sha256", approval)
             self.assertEqual(approval["sources"], [{"source_id": SOURCE_ID, "sha256": original_source_hash}])
             self.assertNotEqual(sha256_file(proxy_video), original_source_hash)

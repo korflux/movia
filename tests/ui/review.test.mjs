@@ -1,5 +1,6 @@
 // Exercita os modulos ESM reais com apenas as bordas do navegador simuladas.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import test from 'node:test';
@@ -58,6 +59,7 @@ async function modules(globals = {}) {
   const context = vm.createContext({ console, URL, URLSearchParams, AbortController, Blob, Response, Headers, ReadableStream,
     setTimeout, clearTimeout, queueMicrotask, ...globals });
   const cache = new Map();
+  const linker = (specifier,parent)=>moduleAt(resolve(dirname(parent.identifier),specifier));
   async function moduleAt(path) {
     if (cache.has(path)) return cache.get(path);
     const pending=readFile(path, 'utf8').then(source=>new vm.SourceTextModule(source, { context, identifier:path }));
@@ -66,7 +68,7 @@ async function modules(globals = {}) {
   }
   return async (name) => {
     const mod = await moduleAt(resolve(STATIC, name));
-    if(mod.status==='unlinked') await mod.link((specifier,parent)=>moduleAt(resolve(dirname(parent.identifier),specifier)));
+    if(mod.status==='unlinked') await mod.link(linker);
     await mod.evaluate();
     return mod.namespace;
   };
@@ -902,7 +904,8 @@ test('erro assincrono de audio conserva regioes prontas e anuncia erro sem prepa
   assert.ok(failAudio);failAudio();
   for(let i=0;i<20&&env.nodes.get('player-error').hidden;i++)await new Promise(setImmediate);
   assert.equal(env.nodes.get('player-error').hidden,false);
-  assert.equal(env.nodes.get('player-error-text').textContent,'Não foi possível reproduzir o áudio.');
+  assert.equal(env.nodes.get('player-error-text').textContent,'Não foi possível reproduzir o áudio. (áudio: Error)',
+    'a mensagem diz a etapa e o nome do erro, nunca a mensagem dele');
   assert.equal(env.nodes.get('review-status').textContent,'Trechos preparados: 1');
 });
 
@@ -1459,7 +1462,7 @@ test('janela que continua interrompida esgota as tentativas, nao fica pronta e m
   assert.deepEqual(buffer.removes,[[5,10],[5,10],[5,10]]);
   assert.equal(ranges.filter(items=>items.length).length,0);
   const error=states.find(state=>state.kind==='error');
-  assert.ok(error);assert.equal(error.message,'Não foi possível preparar este trecho.');
+  assert.ok(error);assert.equal(error.message,'Não foi possível preparar este trecho. (janela: TypeError)');
   await controller.dispose();
 });
 
@@ -1584,6 +1587,63 @@ test('medicao do ganho: o aviso acompanha o estado e, ao terminar, o audio mudo 
     assert.equal(server.calls.filter(call=>call.url==='/api/review/open').length,opens+1,'o audio entra reabrindo a reproducao, nao a pagina');
     assert.ok(FakeMediaSource.instances.at(-1).buffers.some(buffer=>buffer.kind.startsWith('audio/')),'o audio entrou com o ganho da full');
   } finally {await controller.dispose();}
+});
+
+/**
+ * UI-04 (2.23.0): cenário da medição em três estados ditos pelo servidor: `muted` (antes da estimativa, áudio 204),
+ * `estimate` (o áudio sai com a estimativa `estimate` dB) e `final` (medição acabou, ganho `final` dB).
+ */
+async function provisionalScenario({estimate, final}) {
+  FakeMediaSource.instances=[];const clock=manualTimers();const box={phase:'muted'};const calls=[];
+  const server=reviewServer({audio:true,status:()=>({...statusData({preparing:box.phase!=='final',measuring:box.phase!=='final'}),
+    gain_provisional:box.phase==='estimate',audio_gain_db:box.phase==='muted'?null:(box.phase==='estimate'?estimate:final)})});
+  const fetch=async(url,opts)=>{
+    if(url.startsWith('/api/review/audio') && box.phase==='muted'){server.calls.push({url,options:opts});return new Response(null,{status:204});}
+    return server.fetch(url,opts);
+  };
+  const load=await modules({...browserGlobals(fetch),setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout});
+  const review=await load('review.js'),video=new FakeVideo();
+  const controller=review.createReviewPlayer({video,onMeasuring:(...args)=>calls.push(args)});
+  const opens=()=>server.calls.filter(call=>call.url==='/api/review/open').length;
+  const hasAudio=()=>FakeMediaSource.instances.at(-1).buffers.some(buffer=>buffer.kind.startsWith('audio/'));
+  return {clock,box,calls,controller,opens,hasAudio};
+}
+
+test('UI-04: a estimativa libera o audio mudo e o final igual a ela nao reabre a reproducao', { timeout: PRELOAD_TIMEOUT_MS }, async () => {
+  const s=await provisionalScenario({estimate:7.84,final:7.84});
+  try {
+    await s.controller.open({plan_sha256:'a',sources_fingerprint:'b',res:'1/2'},0);await tick(8);
+    assert.equal(s.hasAudio(),false,'antes da estimativa o audio sai mudo');
+    assert.equal(s.calls.at(-1)[2],false,'o aviso diz que o audio esta mudo');
+    s.box.phase='estimate';await s.clock.fire();await tick(12);
+    assert.equal(s.opens(),2,'a estimativa reabre a reproducao uma vez, para o audio entrar');
+    assert.ok(s.hasAudio(),'o audio toca com a estimativa');
+    assert.equal(s.calls.at(-1)[2],true,'o aviso diz que o audio toca com o ganho estimado');
+    await s.clock.fire();await tick(8);
+    assert.equal(s.opens(),2,'consultas seguintes com a mesma estimativa nao reabrem');
+    s.box.phase='final';await s.clock.fire();await tick(12);
+    assert.equal(s.opens(),2,'o ganho final igual ao estimado nao reabre o audio que ja toca');
+    assert.deepEqual(s.calls.at(-1).slice(0,1),[false],'o aviso some no fim da medicao');
+  } finally {await s.controller.dispose();}
+});
+
+test('UI-04: o ganho final diferente da estimativa reabre o audio que tocava', { timeout: PRELOAD_TIMEOUT_MS }, async () => {
+  const s=await provisionalScenario({estimate:7.84,final:8.01});
+  try {
+    await s.controller.open({plan_sha256:'a',sources_fingerprint:'b',res:'1/2'},0);await tick(8);
+    s.box.phase='estimate';await s.clock.fire();await tick(12);
+    assert.equal(s.opens(),2);
+    s.box.phase='final';await s.clock.fire();await tick(12);
+    assert.equal(s.opens(),3,'o final de outro ganho reabre a reproducao, sem recarregar a pagina');
+    assert.ok(s.hasAudio(),'o audio volta com o ganho final');
+  } finally {await s.controller.dispose();}
+});
+
+test('UI-04: api.getReviewStatus recusa gain_provisional e audio_gain_db fora do formato', { timeout: PRELOAD_TIMEOUT_MS }, async () => {
+  for (const extra of [{gain_provisional:'sim'},{audio_gain_db:31},{audio_gain_db:'7'}]) {
+    const load=await modules(browserGlobals(async()=>new Response(JSON.stringify({ok:true,data:{...statusData({}),...extra}}))));
+    await assert.rejects((await load('api.js')).getReviewStatus('L',0),/inválidos/,`recusa ${JSON.stringify(extra)}`);
+  }
 });
 
 test('plano que nao normaliza nunca liga o aviso de medicao nem reabre o audio', { timeout: PRELOAD_TIMEOUT_MS }, async () => {
@@ -2346,4 +2406,933 @@ test('plano exibido que saiu de plans/ devolve a pagina a raiz, pela resposta 40
   assert.equal(page.store.state.planName, null);
   assert.equal(page.store.state.plan.plan_sha256, 'hash-raiz');
   assert.equal(page.states().at(-1), '/api/state');
+});
+
+// --- Trilhas de audio_tracks no modo Fonte (phase 17, passo 7: A15) ---
+
+/** Texto de todos os nos criados pela pagina, de `nodes` e dos filhos de cada um, para conferir o que o painel desenhou. */
+function renderedTexts(env) {
+  const texts = [];
+  const seen = new Set();
+  const visit = node => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    if (typeof node.textContent === 'string' && node.textContent) texts.push(node.textContent);
+    (node.children ?? []).forEach(visit);
+  };
+  env.nodes.forEach(visit);
+  return texts;
+}
+
+test('A15: o painel e o Alt+clique do modo Fonte rotulam o uso da trilha sem quebrar no tipo novo', async () => {
+  FakeMediaSource.instances = [];
+  const uses = [
+    { kind: 'track', index: 1, role: 'music', source_in_s: 2, source_out_s: 4, start_s: 1, end_s: 3, loop: false },
+    { kind: 'track', index: 2, role: 'effect', source_in_s: 8, source_out_s: 10, start_s: 2, end_s: 6, loop: true },
+  ];
+  const plan = { plan_sha256: 'a', sources_fingerprint: 'b', frame_rate: 25, duration_s: 6, segments: [], layers: [],
+    sources: [{ id: 'voice', kind: 'audio', duration_s: 10, frame_rate: 25, available: true, used_count: 2, uses }] };
+  const env = bootstrapGlobals('', plan);
+  const base = env.globals.fetch;
+  env.globals.fetch = async (url, options) => {
+    if (url.startsWith('/api/source/selection')) {
+      return new Response(JSON.stringify({ ok: true, data: { text: 'trecho', status: 'used', source_kind: 'audio',
+        start_s: 2, end_s: 4, duration_s: 2, start_timecode: '00:00:02:00', end_timecode: '00:00:04:00', duration_timecode: '00:00:02:00',
+        parts: [{ kind: 'track', index: 1, role: 'music', loop: false, source_in_s: 2, source_out_s: 4, start_s: 1, end_s: 3,
+          start_timecode: '00:00:01:00', end_timecode: '00:00:03:00' }] } }));
+    }
+    return base(url, options);
+  };
+  const load = await modules(env.globals);
+  await load('app.js');
+  await settle();
+  const sources = await load('sources.js'), store = await load('store.js');
+
+  sources.openSource('voice', { range: { start: 2, end: 4 } });
+  await settle();
+  assert.ok(renderedTexts(env).some(text => text.includes('Trilha 1 (music)')), 'o painel não rotulou a trilha');
+
+  sources.goToUsedPart(2.5);
+  assert.equal(store.state.mode, 'assembly');
+  assert.ok(Math.abs(store.state.cursor - 1.5) < 0.04, 'o Alt+clique leva ao ponto da montagem que a trilha toca (colado na grade)');
+});
+
+// --- Phase 18: trilhas e crossfade na timeline -------------------------------------------------------------------------------
+
+/** Contexto 2D que registra, na ordem, toda chamada e atribuição de propriedade, para comparar o que a timeline desenha. */
+function opsContext(ops) {
+  const props = {};
+  return new Proxy({}, {
+    get: (_target, key) => {
+      if (key === 'createPattern') return () => ({ setTransform() {} });
+      if (key === 'measureText') return text => ({ width: 6 * String(text).length });
+      if (key in props) return props[key];
+      return (...args) => { ops.push([key, ...args]); };
+    },
+    set: (_target, key, value) => { props[key] = value; ops.push(['set', key, typeof value === 'object' ? 'pattern' : value]); return true; },
+  });
+}
+
+/** Plano de 12 s com J e L nos áudios, camadas e legendas, e (opcional) `audio_tracks` e crossfade no corte 1. */
+function timelinePlan({ audioTracks = null, crossfade = false } = {}) {
+  const segment = (index, start, end, audioStart, audioEnd, extra = {}) => ({ index, start_s: start, end_s: end, duration_s: end - start,
+    audio_start_s: audioStart, audio_end_s: audioEnd, source_id: 'main', source_in_s: start, source_out_s: end, fit: 'preserve',
+    audio_mode: 'keep', tracks: [{ source_id: 'main', in_s: audioStart, out_s: audioEnd, gain_db: 0, loop: false }], ...extra });
+  const plan = { plan_sha256: 'a', sources_fingerprint: 'b', frame_rate: 25, duration_s: 12,
+    segments: [
+      segment(1, 0, 4, 0, crossfade ? 4 : 4.5, crossfade ? { crossfade_out_s: 0.5 } : {}),
+      segment(2, 4, 8, 3.5, 8, crossfade ? { crossfade_in_s: 0.5 } : {}),
+      segment(3, 8, 12, 8, 12),
+    ],
+    layers: [{ index: 1, type: 'text', start_s: 1, end_s: 3, text: 'Olá' }, { index: 2, type: 'image', start_s: 5, end_s: 7, source_id: 'logo' }],
+    captions: { items: 1, unplaced: [], occurrences: [{ item: 1, start_s: 0.5, end_s: 1.5, text: 'Primeira fala' }] },
+    sources: [] };
+  if (audioTracks) plan.audio_tracks = audioTracks;
+  return plan;
+}
+
+/** Sobe o app real com o plano, redireciona o canvas da timeline para um contexto que registra e devolve o necessário para desenhar e interagir. */
+async function timelineScenario(plan, options = {}) {
+  return timelineScenarioWith(plan, options, new Map());
+}
+
+/** `timelineScenario` com nós extras do DOM falso (por id) registrados antes de o app subir. */
+async function timelineScenarioWith(plan, { width = 800, height = 400, realColors = false, wrapFetch = null, extraGlobals = {} } = {}, extraNodes) {
+  FakeMediaSource.instances = [];
+  const env = bootstrapGlobals('', plan), draws = [], ops = [];
+  for (const [id, node] of extraNodes) env.nodes.set(id, node);
+  const canvas = new FakeElement('canvas'), scroller = new FakeElement();
+  canvas.getContext = () => opsContext(ops);
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width, height });
+  canvas.setPointerCapture = () => {}; canvas.hasPointerCapture = () => false; canvas.releasePointerCapture = () => {};
+  scroller.scrollLeft = 0; scroller.scrollTop = 0; scroller.clientWidth = width; scroller.clientHeight = height;
+  env.nodes.set('tl-canvas', canvas); env.nodes.set('tl-scroller', scroller);
+  env.globals.requestAnimationFrame = fn => { draws.push(fn); return draws.length; };
+  if (realColors) {
+    const tokens = await cssTokens();
+    env.globals.getComputedStyle = () => ({ getPropertyValue: name => tokens[name.trim()] ?? '' });
+  }
+  if (wrapFetch) env.globals.fetch = wrapFetch(env.globals.fetch);
+  Object.assign(env.globals, extraGlobals);
+  const load = await modules(env.globals);
+  await load('app.js');
+  await settle();
+  const flush = () => { ops.length = 0; while (draws.length) draws.shift()(); return ops.slice(); };
+  return { env, canvas, flush, load, ops };
+}
+
+/** Resumo estável do desenho: SHA-256 da lista de operações (ordem, nomes e argumentos). */
+const opsDigest = ops => createHash('sha256').update(JSON.stringify(ops)).digest('hex');
+
+// Registro do desenho da timeline, de um plano com J, L, camadas e legendas, sem trilhas e sem crossfade, no tamanho padrão
+// do cenário (800x400). O A18 (phase 18) exige que o desenho desse plano só mude por decisão explícita, operação por
+// operação. Regravado em 2026-11-29 na reskin da marca MovIA (Etapa 2, R5, decisão D1 do plano aprovado): cabeça de faixa
+// de 132 px com nome e código, linhas de 24 px, faixa vazia fina, bloco tingido com filete, seleção com etiquetas I e O.
+// Até a 2.18.0 o valor era '887051ca7546b70c64361953e869820726f639e1f6c9dfcb215d5a586d91035a'.
+const TIMELINE_DRAW_DIGEST = '279a732f9743308aa5f398597c1a0c3ac852c17426ed1323f44c37eae3943935';
+
+test('A18: sem audio_tracks e sem crossfade a timeline desenha operação por operação o registro aprovado', async () => {
+  const scenario = await timelineScenario(timelinePlan());
+  const ops = scenario.flush();
+  assert.ok(ops.length > 100, 'a timeline desenhou o plano');
+  assert.equal(opsDigest(ops), TIMELINE_DRAW_DIGEST);
+});
+
+test('timeline medida com a área zerada desenha no primeiro pedido de desenho depois que a área cresce, sem aviso de tamanho', async () => {
+  // Monitor grande (S04E53, 2026-11-29): a timeline ficava vazia até redimensionar a janela. O harness não tem
+  // `ResizeObserver` real, como o navegador que perde o aviso: só o próximo desenho pode encontrar a medida nova.
+  const scenario = await timelineScenario(timelinePlan(), { width: 0, height: 0 });
+  assert.equal(scenario.flush().length, 0, 'com a área zerada nada é desenhado');
+  const scroller = scenario.env.nodes.get('tl-scroller');
+  scroller.clientWidth = 800; scroller.clientHeight = 400;
+  (await scenario.load('timeline.js')).requestDraw();
+  const ops = scenario.flush();
+  assert.ok(ops.length > 100, 'a timeline desenhou o plano assim que a área cresceu');
+  assert.equal(scenario.canvas.width, 800);
+  assert.equal(scenario.canvas.height, 400);
+});
+
+/** Tokens `--nome: valor` do `:root` de `app.css`: o harness devolve token vazio em `getComputedStyle`, então o teste lê os reais. */
+async function cssTokens() {
+  const css = await readFile(resolve(STATIC, 'app.css'), 'utf8');
+  const root = css.slice(css.indexOf(':root {'), css.indexOf('}', css.indexOf(':root {')));
+  return Object.fromEntries([...root.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()]));
+}
+
+/** Contraste WCAG entre duas cores `#rrggbb`. */
+function contrastRatio(a, b) {
+  const luminance = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (high + 0.05) / (low + 0.05);
+}
+
+/** Trilha de `audio_tracks` como a visão do servidor a entrega (padrões aplicados; `source_out_s` sem loop é `in_s` + duração). */
+const audioTrack = (source_id, role, start_s, end_s, extra = {}) => ({ source_id, role, start_s, end_s, in_s: 0, gain_db: 0, loop: false,
+  fade_in_s: 0, fade_out_s: 0, gain_points: [], source_out_s: (extra.in_s ?? 0) + end_s - start_s, ...extra });
+
+/** Textos desenhados pelo canvas com a posição vertical: `[texto, y]`, na ordem. */
+const drawnTexts = ops => ops.filter(op => op[0] === 'fillText').map(op => [op[1], op[3]]);
+
+test('A12: trilhas de voz e de música ganham faixas Voz e Música abaixo das de áudio, sem Efeitos, com cor própria e contraste', async () => {
+  const plan = timelinePlan({ audioTracks: [audioTrack('vozfonte', 'voice', 1, 6), audioTrack('musfonte', 'music', 2, 10)] });
+  const ops = (await timelineScenario(plan, { realColors: true })).flush();
+  const texts = drawnTexts(ops), labelY = name => texts.find(([text]) => text === name)?.[1];
+  assert.ok(labelY('Voz') !== undefined && labelY('Música') !== undefined, 'faltou o rótulo de uma faixa de papel');
+  assert.equal(labelY('Efeitos'), undefined, 'o papel ausente não pode ganhar faixa');
+  assert.ok(labelY('A1') < labelY('Voz') && labelY('Voz') < labelY('Música'), 'as faixas de papel vêm abaixo do áudio dos segmentos');
+  const tokens = await cssTokens();
+  const fills = new Set(ops.filter(op => op[0] === 'set' && op[1] === 'fillStyle').map(op => op[2]));
+  assert.ok(fills.has(tokens['--lane-voice']) && fills.has(tokens['--lane-music']), 'cada papel desenha na própria cor');
+  assert.equal(fills.has(tokens['--lane-effect']), false);
+  assert.equal(new Set([tokens['--lane-voice'], tokens['--lane-music'], tokens['--lane-effect'], tokens['--lane-audio']]).size, 4);
+  // Contraste: o rótulo da faixa (muted sobre o painel) e o texto do bloco (o de maior contraste, branco ou o tom escuro).
+  assert.ok(contrastRatio(tokens['--text-muted'], tokens['--bg-panel']) >= 4.5, 'rótulo da faixa');
+  for (const role of ['voice', 'music', 'effect']) {
+    const fill = tokens[`--lane-${role}`];
+    assert.ok(Math.max(contrastRatio('#ffffff', fill), contrastRatio(tokens['--accent-text'], fill)) >= 4.5, `texto do bloco ${role}`);
+  }
+  const blockText = texts.filter(([text]) => text === 'vozfonte' || text === 'musfonte');
+  assert.equal(blockText.length, 2, 'o bloco de cada trilha mostra a fonte');
+});
+
+/**
+ * Semântica da timeline, sem depender de pixels (Etapa 2, passo 0): o que o humano encontra ao passar o ponteiro e ao
+ * usar Alt+clique. A escala tempo->x é calibrada por dois cliques de scrub, e cada coluna de tempo é varrida de cima a
+ * baixo; o resultado é, por tempo, o conjunto de dicas encontradas e o intervalo que o Alt+clique de cada uma seleciona.
+ * Vale antes e depois da reskin, que muda cores, rótulos e alturas das faixas, mas não o que cada bloco é nem o que seleciona.
+ */
+async function timelineSemantics(plan, times) {
+  const scenario = await hoverScenario(plan, { realColors: true });
+  scenario.flush();
+  const store = await scenario.load('store.js');
+  const fire = (type, x, y, extra = {}) => scenario.canvas.dispatchEvent(Object.assign(new Event(type),
+    { clientX: x, clientY: y, button: 0, pointerId: 1, ...extra }));
+  const rulerY = 2;
+  const cursorAt = x => { fire('pointerdown', x, rulerY + 300); fire('pointerup', x, rulerY + 300); return store.state.cursor; };
+  const [xa, xb] = [300, 700], [ta, tb] = [cursorAt(xa), cursorAt(xb)];
+  const xAt = seconds => xa + (seconds - ta) * (xb - xa) / (tb - ta);
+  const result = [];
+  for (const seconds of times) {
+    const blocks = [];
+    for (let y = 0; y < 400; y++) {
+      fire('pointermove', xAt(seconds), y);
+      const tip = scenario.tip.hidden ? '' : scenario.tip.textContent;
+      if (!tip || blocks.at(-1)?.tip === tip) continue;
+      fire('pointerdown', xAt(seconds), y, { altKey: true });
+      blocks.push({ tip, marks: plain(store.state.marks) });
+      store.state.marks = { start: null, end: null };
+    }
+    // A ordem vertical das faixas é escolha de layout; o registro guarda o conjunto, em ordem estável.
+    result.push({ seconds, blocks: blocks.sort((a, b) => a.tip.localeCompare(b.tip)) });
+  }
+  return result;
+}
+
+// Registro de 2026-11-29 (CLI 2.18.0), antes da reskin: plano do A18 com uma trilha de música. Mudar só junto de uma
+// mudança aprovada de conteúdo de dica ou de seleção, nunca por mudança só visual.
+const TIMELINE_SEMANTICS_DIGEST = 'dc378b641f19fd46ebfcbf1368018076ac09779548831d4ca56f6cfa1b401ffb';
+
+test('Etapa 2: a timeline mantém, por tempo, as dicas dos blocos e o intervalo do Alt+clique de cada um', async () => {
+  const plan = timelinePlan({ audioTracks: [audioTrack('musfonte', 'music', 2, 10)] });
+  const semantics = await timelineSemantics(plan, [0.7, 2.4, 4.2, 6, 9.5]);
+  assert.ok(semantics.every(column => column.blocks.length >= 2), 'cada coluna cruza ao menos vídeo e áudio');
+  if (process.env.EDITOR_RECORD_SEMANTICS) console.log(JSON.stringify(semantics, null, 1));
+  assert.equal(createHash('sha256').update(JSON.stringify(semantics)).digest('hex'), TIMELINE_SEMANTICS_DIGEST);
+});
+
+test('A13: duas trilhas de música sobrepostas ocupam duas linhas da faixa Música', async () => {
+  const plan = timelinePlan({ audioTracks: [audioTrack('mus1', 'music', 1, 6), audioTrack('mus2', 'music', 3, 9)] });
+  const texts = drawnTexts((await timelineScenario(plan, { realColors: true })).flush());
+  assert.equal(texts.filter(([text]) => text === 'Música').length, 1, 'uma faixa só para o papel');
+  const first = texts.find(([text]) => text === 'mus1')[1], second = texts.find(([text]) => text === 'mus2')[1];
+  // `ROW_H` + `ROW_GAP` de `timeline.js`: 18 + 2 até a 2.18.0, 24 + 2 na marca MovIA (Etapa 2, R5).
+  assert.equal(second - first, 26, 'a segunda trilha fica na linha de baixo (altura da linha mais o espaço)');
+  const single = drawnTexts((await timelineScenario(timelinePlan({ audioTracks: [audioTrack('mus1', 'music', 1, 6), audioTrack('mus2', 'music', 6.5, 9)] }),
+    { realColors: true })).flush());
+  assert.equal(single.find(([text]) => text === 'mus2')[1], single.find(([text]) => text === 'mus1')[1], 'sem sobreposição as duas ficam na mesma linha');
+});
+
+/** Mesmo cenário da timeline com a zona e a dica do DOM falso, para o ponteiro mostrar a dica de um bloco. */
+async function hoverScenario(plan, options = {}) {
+  const zone = new FakeElement(), tip = new FakeElement();
+  zone.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 400 });
+  const scenario = await timelineScenarioWith(plan, options, new Map([['timeline', zone], ['tl-tip', tip]]));
+  return { ...scenario, tip };
+}
+
+/** Largura da cabeça das faixas em `timeline.js` (`LABEL_W`): 72 px até a 2.18.0, 132 px na marca MovIA (Etapa 2, R5). */
+const LABEL_W = 132;
+const FIT_PPS = (800 - LABEL_W - 24) / 12;
+/** Posição horizontal (px do canvas) de um instante da montagem de 12 s no zoom inicial de 800 px. */
+const xAtSeconds = seconds => LABEL_W + seconds * FIT_PPS;
+
+test('A14: o bloco da trilha mostra as rampas de fade e a linha de ganho na escala da trilha', async () => {
+  const track = audioTrack('musfonte', 'music', 2, 8, { gain_db: -3, fade_in_s: 1, fade_out_s: 1.5,
+    gain_points: [{ t_s: 1, gain_db: 0 }, { t_s: 3, gain_db: -12 }] });
+  const ops = (await timelineScenario(timelinePlan({ audioTracks: [track] }), { realColors: true })).flush();
+  // Segmentos de reta (moveTo seguido de lineTo) dentro do bloco da trilha, de x1 a x2.
+  const x1 = xAtSeconds(2), x2 = xAtSeconds(8), near = (a, b) => Math.abs(a - b) < 0.01;
+  const strokes = [];
+  let path = [];
+  for (const op of ops) {
+    if (op[0] === 'beginPath') path = [];
+    else if (op[0] === 'moveTo') path = [[op[1], op[2]]];
+    else if (op[0] === 'lineTo') path.push([op[1], op[2]]);
+    else if (op[0] === 'stroke' && path.length >= 2) strokes.push(path);
+  }
+  const rampIn = strokes.find(p => p.length === 2 && near(p[0][0], x1) && near(p[1][0], x1 + FIT_PPS) && p[1][1] < p[0][1]);
+  const rampOut = strokes.find(p => p.length === 2 && near(p[0][0], x2 - 1.5 * FIT_PPS) && near(p[1][0], x2) && p[1][1] > p[0][1]);
+  assert.ok(rampIn, 'rampa de subida do fade-in de 1 s');
+  assert.ok(rampOut, 'rampa de descida do fade-out de 1,5 s');
+  // Altura da linha do bloco (`ROW_H`): 18 px até a 2.18.0, 24 px na marca MovIA (Etapa 2, R5).
+  assert.equal(rampIn[0][1] - rampIn[1][1], 24, 'a rampa vai da base ao topo do bloco');
+  const gainLine = strokes.find(p => p.length >= 4 && near(p[0][0], x1) && near(p[p.length - 1][0], x2));
+  assert.ok(gainLine, 'linha de ganho do começo ao fim do bloco');
+  const ys = gainLine.map(([, y]) => y), top = Math.min(...ys), bottom = Math.max(...ys);
+  assert.equal(bottom - top, 18, 'a escala vai do menor ao maior ganho da trilha, com folga de 3 px');
+  assert.ok(near(gainLine[0][1], top) || near(gainLine[1][1], top), 'o ganho maior (-3 dB) fica no alto');
+  assert.ok(near(gainLine[gainLine.length - 1][1], bottom), 'o ganho menor (-15 dB) fica embaixo');
+});
+
+test('A14: a dica do bloco da trilha mostra o papel, os intervalos e o ganho em dB sob o ponteiro', async () => {
+  const track = audioTrack('musfonte', 'music', 2, 8, { in_s: 10, gain_db: -3, gain_points: [{ t_s: 1, gain_db: 0 }, { t_s: 3, gain_db: -12 }] });
+  const scenario = await hoverScenario(timelinePlan({ audioTracks: [track] }), { realColors: true });
+  const ops = scenario.flush();
+  const rowY = drawnTexts(ops).find(([text]) => text === 'Música')[1];
+  const move = (seconds) => {
+    const event = Object.assign(new Event('pointermove'), { clientX: xAtSeconds(seconds), clientY: rowY, button: 0 });
+    scenario.canvas.dispatchEvent(event);
+    return scenario.tip.textContent;
+  };
+  const text = move(4);
+  assert.match(text, /Trilha 1 \(Música\)/);
+  assert.match(text, /musfonte/);
+  assert.match(text, /Montagem 2\.000 s a 8\.000 s/);
+  assert.match(text, /Fonte 10\.000 s a 16\.000 s/);
+  assert.match(text, /-9\.0 dB/, 'em 4 s a trilha está a meio caminho entre 0 e -12 dB dos pontos, mais o ganho de -3 dB');
+  assert.match(move(2.2), /-3\.0 dB/, 'antes do primeiro ponto vale o primeiro ponto (0 dB) mais o ganho da trilha');
+  assert.match(move(7), /-15\.0 dB/, 'depois do último ponto vale o último ponto');
+});
+
+test('A14: a dica da trilha em loop mostra o fim do intervalo na fonte vindo do servidor, nao in_s mais a duracao', async () => {
+  // Trilha de 0 a 20 s em loop sobre uma fonte de 6 s: o servidor lê a fonte de `in_s` a `source_out_s` (6 s) e repete.
+  const track = audioTrack('efeito', 'effect', 0, 20, { loop: true, in_s: 1, source_out_s: 6 });
+  const scenario = await hoverScenario(timelinePlan({ audioTracks: [track] }), { realColors: true });
+  const rowY = drawnTexts(scenario.flush()).find(([text]) => text === 'Efeitos')[1];
+  scenario.canvas.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: xAtSeconds(3), clientY: rowY, button: 0 }));
+  const text = scenario.tip.textContent;
+  assert.match(text, /Fonte 1\.000 s a 6\.000 s, em loop/);
+  assert.doesNotMatch(text, /21\.000/);
+});
+
+/** Segmentos de reta isolados (moveTo, lineTo, stroke) que sobem ou descem, em px do canvas: `[[x1, y1], [x2, y2]]`. */
+function slantedStrokes(ops) {
+  const found = [];
+  let path = [];
+  for (const op of ops) {
+    if (op[0] === 'beginPath') path = [];
+    else if (op[0] === 'moveTo') path = [[op[1], op[2]]];
+    else if (op[0] === 'lineTo') path.push([op[1], op[2]]);
+    else if (op[0] === 'stroke' && path.length === 2 && path[0][0] !== path[1][0] && path[0][1] !== path[1][1]) found.push(path);
+  }
+  return found;
+}
+
+test('A15: corte com crossfade mostra duas rampas cruzadas sobre a hachura e o mesmo corte sem crossfade so a hachura', async () => {
+  const withCrossfade = slantedStrokes((await timelineScenario(timelinePlan({ crossfade: true }))).flush());
+  const xa = xAtSeconds(3.5), xb = xAtSeconds(4), near = (a, b) => Math.abs(a - b) < 0.01;
+  const inOverlap = withCrossfade.filter(([[x1], [x2]]) => near(x1, xa) && near(x2, xb));
+  assert.equal(inOverlap.filter(([[, y1], [, y2]]) => y2 < y1).length, 2, 'uma rampa que sobe em cada bloco do corte');
+  assert.equal(inOverlap.filter(([[, y1], [, y2]]) => y2 > y1).length, 2, 'uma rampa que desce em cada bloco do corte');
+  assert.equal(withCrossfade.length, 4, 'nada alem das duas rampas cruzadas nos dois blocos');
+  const plain = timelinePlan();
+  plain.segments[0].audio_end_s = 4; // mesmo corte J de 0,5 s, sem o campo
+  const without = (await timelineScenario(plain)).flush();
+  assert.equal(slantedStrokes(without).length, 0, 'sem crossfade so a hachura, sem rampas');
+  assert.ok(without.some(op => op[0] === 'fillRect'), 'a hachura segue desenhada');
+});
+
+test('A16: Alt+clique num bloco de trilha seleciona o intervalo exato dela e o Copiar para IA leva a secao Trilhas', async () => {
+  const track = audioTrack('musfonte', 'music', 2.013, 7.987);
+  const requests = [];
+  let copied = null;
+  const text = ['Trecho', 'Trilhas:', '- Trilha 1 (music): fonte "musfonte"', 'Pedido:'].join('\n');
+  const wrapFetch = base => async (url, options) => {
+    if (url.startsWith('/api/selection')) {
+      requests.push(url);
+      return new Response(JSON.stringify({ ok: true, data: { text, start_s: 2.013, end_s: 7.987, duration_s: 5.974, start_timecode: '00:00:02:00',
+        end_timecode: '00:00:07:24', duration_timecode: '00:00:05:24', segments: [], layers: [], captions: [],
+        tracks: [{ index: 1, source_id: 'musfonte', role: 'music', loop: false, source_in_s: 0, source_out_s: 5.974, start_s: 2.013, end_s: 7.987 }] } }));
+    }
+    return base(url, options);
+  };
+  const navigator = { clipboard: { writeText: async value => { copied = value; } } };
+  const scenario = await hoverScenario(timelinePlan({ audioTracks: [track] }), { realColors: true, wrapFetch, extraGlobals: { navigator } });
+  const ops = scenario.flush();
+  const rowY = drawnTexts(ops).find(([name]) => name === 'Música')[1];
+  scenario.canvas.dispatchEvent(Object.assign(new Event('pointerdown'), { clientX: xAtSeconds(5), clientY: rowY, button: 0, altKey: true, pointerId: 1 }));
+  await settle();
+  const store = await scenario.load('store.js'), panel = await scenario.load('panel.js');
+  assert.deepEqual(plain(store.state.marks), { start: 2.013, end: 7.987 }, 'a seleção cobre o intervalo exato da trilha, sem colar na grade');
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /start=2\.013/);
+  assert.match(requests[0], /end=7\.987/);
+  await panel.copySelection();
+  assert.match(copied, /Trilhas:\n- Trilha 1 \(music\)/);
+});
+
+/** Resposta de `/api/selection` do servidor, com ou sem `tracks` (a chave só existe quando o plano tem `audio_tracks`). */
+function selectionPayload(withTracks) {
+  const data = { text: 'trecho', start_s: 2, end_s: 6, duration_s: 4, start_timecode: '00:00:02:00', end_timecode: '00:00:06:00',
+    duration_timecode: '00:00:04:00',
+    segments: [{ index: 1, source_id: 'main', video: { source_in_s: 2, source_out_s: 4 }, audio_cut: null }],
+    layers: [{ index: 1, type: 'text', text: 'Olá', start_s: 1, end_s: 3 }], captions: [] };
+  if (withTracks) {
+    data.tracks = [
+      { index: 1, source_id: 'musfonte', role: 'music', loop: false, source_in_s: 0, source_out_s: 5.974, start_s: 2.013, end_s: 7.987 },
+      { index: 2, source_id: 'efeito', role: 'effect', loop: true, source_in_s: 1, source_out_s: 3, start_s: 3, end_s: 6 },
+    ];
+  }
+  return data;
+}
+
+/** Sobe o app, seleciona [2, 6] s no modo Montagem e devolve os títulos das seções do painel e o texto dos itens. */
+async function panelSections(withTracks) {
+  const wrapFetch = base => async (url, options) => url.startsWith('/api/selection')
+    ? new Response(JSON.stringify({ ok: true, data: selectionPayload(withTracks) }))
+    : base(url, options);
+  const scenario = await timelineScenarioWith(timelinePlan(), { wrapFetch }, new Map());
+  const selection = await scenario.load('selection.js');
+  selection.selectRange(2, 6, { exact: true });
+  await settle();
+  const sections = scenario.env.nodes.get('panel-body').children.filter(node => node.tagName === 'SECTION');
+  return sections.map(node => ({ title: node.children[0].textContent, text: JSON.stringify(plainNode(node)) }));
+}
+
+/** Árvore de textos de um nó do DOM falso (para conferir o conteúdo sem depender de seletores). */
+const plainNode = node => ({ text: node.textContent ?? '', children: (node.children ?? []).map(plainNode) });
+
+test('A17: com trecho que uma trilha cruza o painel mostra Trilhas depois de Segmentos com papel, fonte e intervalos', async () => {
+  const sections = await panelSections(true);
+  assert.deepEqual(sections.map(section => section.title), ['Segmentos', 'Trilhas', 'Camadas', 'Legendas']);
+  const tracks = sections[1].text;
+  for (const expected of ['Trilha 1', 'Música', 'musfonte', '0.000 s a 5.974 s', '2.013 s a 7.987 s', 'Trilha 2', 'Efeitos', 'em loop']) {
+    assert.ok(tracks.includes(expected), `a seção Trilhas deve citar ${expected}`);
+  }
+});
+
+test('A18: sem audio_tracks o painel Trecho não ganha a seção Trilhas e segue com as seções da 2.9.0', async () => {
+  const sections = await panelSections(false);
+  assert.deepEqual(sections.map(section => section.title), ['Segmentos', 'Camadas', 'Legendas']);
+});
+
+test('A19: três papéis e um corte com crossfade percorrem abrir, selecionar, Alt+clique e dica sem erro no console', async () => {
+  const errors = [];
+  const consoleStub = { ...console, error: (...args) => errors.push(args), warn: (...args) => errors.push(args) };
+  const plan = timelinePlan({ crossfade: true, audioTracks: [audioTrack('vozfonte', 'voice', 1, 6, { fade_in_s: 0.5 }),
+    audioTrack('musfonte', 'music', 2, 10, { fade_out_s: 1, gain_points: [{ t_s: 1, gain_db: -6 }] }), audioTrack('efeito', 'effect', 5, 7, { loop: true })] });
+  const wrapFetch = base => async (url, options) => url.startsWith('/api/selection')
+    ? new Response(JSON.stringify({ ok: true, data: selectionPayload(true) })) : base(url, options);
+  const scenario = await hoverScenario(plan, { realColors: true, wrapFetch, extraGlobals: { console: consoleStub } });
+  const ops = scenario.flush();
+  const texts = drawnTexts(ops);
+  for (const label of ['Voz', 'Música', 'Efeitos']) assert.ok(texts.some(([text]) => text === label), `faixa ${label}`);
+  const rowY = name => texts.find(([text]) => text === name)[1];
+  const fire = (type, seconds, name, extra = {}) => scenario.canvas.dispatchEvent(Object.assign(new Event(type),
+    { clientX: xAtSeconds(seconds), clientY: rowY(name), button: 0, pointerId: 1, ...extra }));
+  for (const [seconds, name] of [[3, 'Voz'], [5, 'Música'], [6, 'Efeitos'], [3.75, 'A1']]) {
+    fire('pointermove', seconds, name);
+    fire('pointerdown', seconds, name, { altKey: true });
+    await settle();
+    scenario.flush();
+  }
+  assert.deepEqual(errors, [], 'o console não pode registrar erro nem aviso');
+});
+
+test('A14: trilha sem variação de ganho não desenha a linha de ganho e mantém as rampas de fade', async () => {
+  const track = audioTrack('musfonte', 'music', 2, 8, { gain_db: -3, fade_in_s: 1 });
+  const strokes = slantedStrokes((await timelineScenario(timelinePlan({ audioTracks: [track] }), { realColors: true })).flush());
+  assert.equal(strokes.length, 1, 'só a rampa do fade-in, sem reta de ganho cortando o nome da fonte');
+});
+
+test('A12: o rotulo do bloco de trilha fica fora das rampas de fade e mantem 4,5:1 sobre a cor de fundo', async () => {
+  const tracks = [audioTrack('vozfonte', 'voice', 1, 6, { fade_in_s: 0.5, fade_out_s: 0.5 }),
+    audioTrack('musfonte', 'music', 0, 9, { fade_in_s: 1, fade_out_s: 1.5 })];
+  const scenario = await timelineScenario(timelinePlan({ audioTracks: tracks }), { realColors: true });
+  const ops = scenario.flush();
+  const tokens = await cssTokens();
+  // Na marca MovIA (Etapa 2, R5) o fundo do bloco é a cor do papel tingida sobre o painel (`mixHex` de `timeline.js`, a mesma
+  // regra do desenho), não mais a cor cheia: o contraste de 4,5:1 vale sobre esse fundo real.
+  const { mixHex, TINT } = await scenario.load('timeline.js');
+  const labels = ops.map((op, index) => ({ op, index })).filter(({ op }) => op[0] === 'fillText' && ['vozfonte', 'musfonte'].includes(op[1]));
+  assert.equal(labels.length, 2, 'cada bloco de trilha mostra a fonte');
+  for (const { op: [, text, x], index } of labels) {
+    const track = tracks.find(item => item.source_id === text), role = track.role;
+    const left = xAtSeconds(track.start_s) + track.fade_in_s * FIT_PPS, right = xAtSeconds(track.end_s) - track.fade_out_s * FIT_PPS;
+    assert.ok(x >= left - 1e-6, `${text}: o texto começa dentro da rampa do fade-in`);
+    assert.ok(x + 6 * text.length <= right + 1e-6, `${text}: o texto termina dentro da rampa do fade-out`);
+    const fill = ops.slice(0, index).findLast(op => op[0] === 'set' && op[1] === 'fillStyle')[2];
+    const background = mixHex(tokens[`--lane-${role}`], tokens['--bg-panel'], TINT);
+    assert.ok(contrastRatio(fill, background) >= 4.5, `${text}: contraste do rótulo sobre o fundo do bloco`);
+  }
+});
+
+// Phase 21, A14: o aviso de cor aproximada do player. O DOM é uma borda simulada (elementos que aceitam qualquer chamada);
+// o player e o store são os módulos reais.
+function fakeDom() {
+  const elements = new Map();
+  const element = () => new Proxy({ hidden: true, dataset: {}, style: {}, textContent: '', children: [], value: '' }, {
+    get: (target, key) => (key in target ? target[key] : (key === 'classList' ? { add() {}, remove() {}, toggle() {}, contains: () => false }
+      : (...args) => (key === 'querySelector' || key === 'closest' ? element() : (key === 'querySelectorAll' ? [] : undefined)))),
+    set: (target, key, value) => { target[key] = value; return true; },
+  });
+  const document = {
+    getElementById: (id) => { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
+    documentElement: { dataset: {} }, addEventListener() {}, removeEventListener() {}, visibilityState: 'visible',
+    querySelector: () => element(), querySelectorAll: () => [], createElement: () => element(), body: element(),
+  };
+  return { document, elements };
+}
+
+test('phase-21:A14: o aviso de cor aparece so na montagem, numa fracao e com LUT no plano', async () => {
+  const { document, elements } = fakeDom();
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+  const load = await modules({ document, localStorage: storage, requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+    window: { addEventListener() {}, localStorage: storage }, addEventListener() {}, navigator: {}, fetch: async () => new Response('{}') });
+  const player = await load('player.js'), store = await load('store.js');
+  const notice = elements.get('color-notice');
+  assert.equal(notice.hidden, true);
+  assert.equal(player.colorNoticeVisible({ uses_lut: true }, 'assembly', '1/2'), true);
+  assert.equal(player.colorNoticeVisible({ uses_lut: true }, 'assembly', 'full'), false);
+  assert.equal(player.colorNoticeVisible({}, 'assembly', '1/2'), false);
+  assert.equal(player.colorNoticeVisible(null, 'assembly', '1/2'), false);
+  assert.equal(player.colorNoticeVisible({ uses_lut: true }, 'source', '1/2'), false);
+  const { state, emit } = store;
+  Object.assign(state, { plan: { uses_lut: true }, mode: 'assembly', res: '1/2' });
+  emit('res');
+  assert.equal(notice.hidden, false);
+  state.res = 'full';
+  emit('res');
+  assert.equal(notice.hidden, true);
+  Object.assign(state, { plan: { }, res: '1/3' });
+  emit('res');
+  assert.equal(notice.hidden, true);
+});
+
+// --- Etapa 2, A1 (P4): magnetismo na seleção -------------------------------------------------------------------------------
+
+test('P4: snapTime gruda no candidato mais próximo dentro do raio em pixels e respeita o Ctrl', async () => {
+  const { snapTime, SNAP_RADIUS_PX } = await import('../../src/editor/ui/static/snap.js');
+  assert.equal(SNAP_RADIUS_PX, 8);
+  const candidates = [{ t: 4, label: 'fim do segmento 1' }, { t: 4.1, label: 'início do segmento 2' }];
+  // 100 px/s: o raio de 8 px vale 0,08 s.
+  assert.deepEqual(snapTime(3.95, candidates, 100), { seconds: 4, snapped: true, label: 'fim do segmento 1' });
+  assert.deepEqual(snapTime(4.07, candidates, 100), { seconds: 4.1, snapped: true, label: 'início do segmento 2' });
+  assert.deepEqual(snapTime(3.9, candidates, 100), { seconds: 3.9, snapped: false, label: null }, 'fora do raio não gruda');
+  assert.deepEqual(snapTime(3.95, candidates, 100, { enabled: false }), { seconds: 3.95, snapped: false, label: null }, 'Ctrl solta');
+  assert.equal(snapTime(3.9, candidates, 1000).snapped, false, 'com mais zoom o mesmo raio em pixels cobre menos tempo');
+  assert.equal(snapTime(4.05, [{ t: 4, label: 'a' }, { t: 4.1, label: 'b' }], 100).label, 'a', 'empate fica com o primeiro');
+});
+
+test('P4: Shift+arraste perto do fim de um segmento gruda nele, desenha a guia com a etiqueta e Ctrl solta o ímã', async () => {
+  const scenario = await hoverScenario(timelinePlan(), { realColors: true });
+  scenario.flush();
+  const store = await scenario.load('store.js');
+  const fire = (type, x, extra = {}) => scenario.canvas.dispatchEvent(Object.assign(new Event(type),
+    { clientX: x, clientY: 200, button: 0, pointerId: 1, shiftKey: true, ...extra }));
+  // O segmento 1 termina em 4 s; 5 px antes dele cai dentro do raio de 8 px.
+  fire('pointerdown', xAtSeconds(1));
+  fire('pointermove', xAtSeconds(4) - 5);
+  const ops = scenario.flush();
+  assert.ok(drawnTexts(ops).some(([text]) => text === 'fim do segmento 1 · 00:00:04:00'), 'a guia diz onde grudou');
+  assert.equal(scenario.env.nodes.get('tl-hint').textContent.startsWith('Ímã ligado · Ctrl solta'), true);
+  fire('pointerup', xAtSeconds(4) - 5);
+  assert.deepEqual(plain(store.state.marks), { start: 1, end: 4 }, 'a saída grudou no fim exato do segmento');
+  assert.equal(drawnTexts(scenario.flush()).some(([text]) => text.startsWith('fim do segmento')), false, 'a guia some ao soltar');
+  // Mesmo gesto com Ctrl: a saída fica no quadro sob o ponteiro, antes do fim do segmento.
+  fire('pointerdown', xAtSeconds(1), { ctrlKey: true });
+  fire('pointermove', xAtSeconds(4) - 5, { ctrlKey: true });
+  fire('pointerup', xAtSeconds(4) - 5, { ctrlKey: true });
+  assert.ok(store.state.marks.end < 4, 'sem ímã a saída não pula para o fim do segmento');
+  assert.equal(Math.abs(store.state.marks.end * 25 - Math.round(store.state.marks.end * 25)) < 1e-6, true, 'e continua num quadro exato');
+});
+
+// --- Etapa 2, A2 (P1): duplo clique abre a fonte inteira -----------------------------------------------------------------
+
+test('P1: duplo clique no segmento abre a fonte no ponto de entrada com o trecho destacado, e Voltar retorna ao cursor', async () => {
+  const plan = timelinePlan();
+  plan.sources = [{ id: 'main', kind: 'video', duration_s: 12, frame_rate: 25, available: true, used_count: 3, uses: [] }];
+  const scenario = await hoverScenario(plan, { realColors: true });
+  const texts = drawnTexts(scenario.flush());
+  const videoY = texts.find(([text]) => text === 'Vídeo')[1], textY = texts.find(([text]) => text === 'Texto')[1];
+  const store = await scenario.load('store.js');
+  const fire = (type, seconds, y) => scenario.canvas.dispatchEvent(Object.assign(new Event(type),
+    { clientX: xAtSeconds(seconds), clientY: y, button: 0, pointerId: 1 }));
+  // O clique simples antes do duplo move o cursor, como no navegador: é esse ponto que o Voltar devolve.
+  fire('pointerdown', 6, videoY); fire('pointerup', 6, videoY);
+  const montageCursor = store.state.cursor;
+  fire('dblclick', 6, videoY);
+  await settle();
+  assert.equal(store.state.mode, 'source');
+  assert.equal(store.state.sourceId, 'main');
+  assert.equal(store.state.cursor, 4, 'o cursor da fonte fica na entrada do segmento 2');
+  assert.deepEqual(plain(store.state.marks), { start: 4, end: 8 }, 'o trecho do segmento fica destacado');
+  const origin = scenario.env.nodes.get('source-origin');
+  assert.equal(origin.hidden, false);
+  assert.equal(scenario.env.nodes.get('source-origin-text').textContent, 'Aberta pelo segmento 2 da montagem (00:00:04:00)');
+  scenario.env.nodes.get('source-origin-back').dispatchEvent(new Event('click'));
+  // Conferido na hora, como no A15: depois disso o vídeo simulado do harness informa o quadro 0 e move o cursor.
+  assert.equal(store.state.mode, 'assembly');
+  assert.equal(store.state.cursor, montageCursor, 'volta ao mesmo ponto da montagem');
+  await settle();
+  assert.equal(origin.hidden, true, 'a faixa some fora da fonte aberta pelo duplo clique');
+  // Letreiro não tem vídeo de origem: o duplo clique só seleciona o bloco.
+  fire('dblclick', 2, textY);
+  await settle();
+  assert.equal(store.state.mode, 'assembly');
+  assert.deepEqual(plain(store.state.marks), { start: 1, end: 3 });
+});
+
+// --- Etapa 2, A3 (P3, P5 e P6): menu do botão direito e lista de pedidos -------------------------------------------------
+
+/** Cenário da timeline com `document.body` (onde o menu abre), `sessionStorage` e clipboard simulados. */
+async function requestsScenario({ wrapFetch = null } = {}) {
+  const storage = new Map();
+  const sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: key => storage.delete(key) };
+  const clipboard = { text: null };
+  const navigator = { clipboard: { writeText: async value => { clipboard.text = value; } } };
+  const scenario = await hoverScenario(timelinePlan(), { realColors: true, wrapFetch, extraGlobals: { sessionStorage, navigator } });
+  const body = new FakeElement('body');
+  // `remove()` do DOM real, que o elemento falso não tem: o menu sai do corpo ao fechar.
+  body.append = (...items) => { for (const item of items) { item.remove = () => { body.children = body.children.filter(child => child !== item); }; body.children.push(item); } };
+  scenario.env.document.body = body;
+  const texts = drawnTexts(scenario.flush());
+  const laneY = name => texts.find(([text]) => text === name)[1];
+  const menu = () => scenario.env.document.body.children[0] ?? null;
+  const button = label => {
+    const found = [];
+    const visit = node => { if (node.tagName === 'BUTTON' && node.textContent === label) found.push(node); (node.children ?? []).forEach(visit); };
+    visit(menu());
+    return found;
+  };
+  const rightClick = (seconds, y) => scenario.canvas.dispatchEvent(Object.assign(new Event('contextmenu'),
+    { clientX: xAtSeconds(seconds), clientY: y, button: 2, preventDefault() {} }));
+  return { ...scenario, storage, clipboard, laneY, menu, button, rightClick, requests: await scenario.load('requests.js') };
+}
+
+test('P3: botão direito numa legenda oferece item, quadro e trecho e Excluir item entra na lista com a marca na timeline', async () => {
+  const scenario = await requestsScenario();
+  scenario.rightClick(1, scenario.laneY('Legendas'));
+  const heads = scenario.menu().children.filter(node => node.className.startsWith('ctx-head'));
+  assert.equal(heads[0].children[1].textContent, 'legenda 1 · "Primeira fala"');
+  assert.match(heads[1].children[1].textContent, /^00:00:00:00 · segmento 1$/);
+  assert.equal(heads[2].children[1].textContent, 'sem seleção · marque com I e O', 'sem I e O o trecho fica sem ação');
+  scenario.button('Excluir')[0].dispatchEvent(new Event('click'));
+  assert.equal(scenario.menu(), null, 'o menu fecha ao escolher');
+  const list = scenario.requests.requestList();
+  assert.deepEqual(plain(list.map(item => item.payload)), [{ action: 'delete', target: 'item', kind: 'caption', index: 1 }]);
+  assert.equal(scenario.env.nodes.get('requests-count').textContent, '1');
+  assert.equal(scenario.env.nodes.get('requests-count').hidden, false);
+  const ops = scenario.flush();
+  assert.ok(ops.some(op => op[0] === 'arc'), 'o bloco com pedido ganha a marca');
+  // A lista vive por página na versão exibida (D2): sessionStorage sob o plano (raiz) e o hash.
+  assert.ok(scenario.storage.has('movia.requests::a'));
+});
+
+test('P5: Alterar… abre o campo, Enter adiciona com a nota e Esc volta ao menu sem adicionar', async () => {
+  const scenario = await requestsScenario();
+  const store = await scenario.load('store.js'), selection = await scenario.load('selection.js');
+  selection.selectRange(2, 6, { exact: true });
+  scenario.rightClick(3, scenario.laneY('Vídeo'));
+  const changeButtons = scenario.button('Alterar…');
+  assert.equal(changeButtons.length, 3, 'item, quadro e trecho têm Alterar');
+  changeButtons[2].dispatchEvent(new Event('click'));
+  const input = scenario.menu().children.find(node => node.tagName === 'INPUT');
+  assert.equal(input.maxLength, 300);
+  input.value = 'x';
+  input.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape', preventDefault() {}, stopPropagation() {} }));
+  assert.equal(scenario.requests.requestList().length, 0, 'Esc não adiciona');
+  assert.ok(scenario.button('Alterar…').length === 3, 'Esc volta ao menu');
+  scenario.button('Alterar…')[2].dispatchEvent(new Event('click'));
+  const field = scenario.menu().children.find(node => node.tagName === 'INPUT');
+  field.value = '  cortar a respiração  ';
+  field.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Enter', preventDefault() {}, stopPropagation() {} }));
+  assert.deepEqual(plain(scenario.requests.requestList()[0].payload),
+    { action: 'change', target: 'range', start: 2, end: 6, note: 'cortar a respiração' });
+  assert.equal(store.state.mode, 'assembly');
+});
+
+test('P6: Copiar pedidos envia a versão exibida e os pedidos, copia o texto e mantém a lista; PLAN_CHANGED a descarta', async () => {
+  const posted = [];
+  let status = 200;
+  const wrapFetch = base => async (url, options) => {
+    if (url === '/api/requests/text') {
+      posted.push(JSON.parse(options.body));
+      return status === 200
+        ? new Response(JSON.stringify({ ok: true, data: { text: 'Pedidos da revisão\n1. Excluir quadro', count: 1 } }))
+        : new Response(JSON.stringify({ ok: false, error: { code: 'PLAN_CHANGED', message: 'mudou' } }), { status: 409 });
+    }
+    return base(url, options);
+  };
+  const scenario = await requestsScenario({ wrapFetch });
+  scenario.rightClick(5, scenario.laneY('Vídeo'));
+  scenario.button('Excluir')[1].dispatchEvent(new Event('click'));
+  await scenario.requests.copyRequests();
+  assert.deepEqual(plain(posted[0]), { plan_sha256: 'a', requests: [{ action: 'delete', target: 'frame', t: 0 }] });
+  assert.equal(scenario.clipboard.text, 'Pedidos da revisão\n1. Excluir quadro');
+  assert.equal(scenario.requests.requestList().length, 1, 'copiar mantém a lista');
+  status = 409;
+  await scenario.requests.copyRequests();
+  assert.equal(scenario.requests.requestList().length, 0, 'versão nova do plano descarta a lista');
+  assert.equal(scenario.storage.has('movia.requests::a'), false);
+});
+
+test('P3: tecla Menu no canvas abre o menu sem item, e o pedido de quadro usa o cursor', async () => {
+  const scenario = await requestsScenario();
+  scenario.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 400 });
+  scenario.canvas.dispatchEvent(Object.assign(new Event('keydown'), { key: 'ContextMenu', preventDefault() {} }));
+  const heads = scenario.menu().children.filter(node => node.className.startsWith('ctx-head'));
+  assert.equal(heads[0].children[0].textContent, 'Quadro', 'pelo teclado não há item: o primeiro alvo é o quadro');
+});
+
+// --- Etapa 2, A4 (P7): editar o texto da legenda ---------------------------------------------------------------------------
+
+/** Editor aberto pelo duplo clique na legenda 1 do cenário, com a resposta da gravação controlada por `reply`. */
+async function captionScenario(reply) {
+  const posted = [];
+  const wrapFetch = base => async (url, options) => {
+    if (url === '/api/captions/text') {
+      posted.push(JSON.parse(options.body));
+      return reply(posted.length);
+    }
+    return base(url, options);
+  };
+  const scenario = await requestsScenario({ wrapFetch });
+  scenario.canvas.dispatchEvent(Object.assign(new Event('dblclick'),
+    { clientX: xAtSeconds(1), clientY: scenario.laneY('Legendas'), button: 0 }));
+  const editor = () => scenario.env.document.body.children.find(node => node.className === 'caption-editor') ?? null;
+  const part = className => {
+    let found = null;
+    const visit = node => { if (node.className === className) found = node; (node.children ?? []).forEach(visit); };
+    visit(editor());
+    return found;
+  };
+  const key = (name, extra = {}) => part('caption-editor-field').dispatchEvent(Object.assign(new Event('keydown'),
+    { key: name, preventDefault() {}, stopPropagation() {}, ...extra }));
+  return { ...scenario, posted, editor, part, key };
+}
+
+test('P7: duplo clique na legenda abre o texto atual com o contador e Enter grava a versão exibida', async () => {
+  const scenario = await captionScenario(() => new Response(JSON.stringify({ ok: true,
+    data: { plan_sha256: 'b', index: 1, occurrences: 1 } })));
+  assert.ok(scenario.editor(), 'o editor abriu');
+  const field = scenario.part('caption-editor-field');
+  assert.equal(field.value, 'Primeira fala');
+  assert.equal(field.maxLength, 200);
+  assert.equal(scenario.part('caption-editor-count').textContent, '13/200');
+  field.value = 'Primeira fala corrigida';
+  field.dispatchEvent(new Event('input'));
+  assert.equal(scenario.part('caption-editor-count').textContent, '23/200');
+  scenario.key('Enter', { shiftKey: true });
+  assert.equal(scenario.posted.length, 0, 'Shift+Enter quebra a linha, não salva');
+  scenario.key('Enter');
+  await settle();
+  assert.deepEqual(plain(scenario.posted), [{ plan_sha256: 'a', index: 1, text: 'Primeira fala corrigida' }]);
+  assert.equal(scenario.editor(), null, 'o editor fecha depois de gravar');
+  assert.match(scenario.env.nodes.get('toast').textContent, /^Legenda salva no plano/);
+});
+
+test('P7: conflito mantém o texto digitado, avisa que nada foi gravado e o próximo salvar usa a versão nova', async () => {
+  const scenario = await captionScenario(attempt => attempt === 1
+    ? new Response(JSON.stringify({ ok: false, error: { code: 'PLAN_CHANGED', message: 'mudou' } }), { status: 409 })
+    : new Response(JSON.stringify({ ok: true, data: { plan_sha256: 'c', index: 1, occurrences: 1 } })));
+  const field = scenario.part('caption-editor-field');
+  field.value = 'Texto que não pode sumir';
+  scenario.key('Enter');
+  await settle();
+  assert.ok(scenario.editor(), 'o editor continua aberto');
+  assert.equal(scenario.part('caption-editor-field').value, 'Texto que não pode sumir');
+  assert.match(scenario.part('caption-editor-info').textContent, /Nada foi gravado/);
+  const store = await scenario.load('store.js');
+  store.state.plan = { ...store.state.plan, plan_sha256: 'nova' };
+  scenario.key('Enter');
+  await settle();
+  assert.equal(scenario.posted[1].plan_sha256, 'nova', 'o segundo salvar manda a versão que a tela exibe agora');
+  assert.equal(scenario.editor(), null);
+});
+
+test('P7: Esc cancela sem gravar e o menu do botão direito oferece Editar texto na legenda', async () => {
+  const scenario = await captionScenario(() => { throw new Error('não deveria gravar'); });
+  scenario.key('Escape');
+  assert.equal(scenario.editor(), null);
+  assert.equal(scenario.posted.length, 0);
+  scenario.rightClick(1, scenario.laneY('Legendas'));
+  assert.equal(scenario.button('Editar texto').length, 1);
+  scenario.button('Editar texto')[0].dispatchEvent(new Event('click'));
+  assert.ok(scenario.editor(), 'Editar texto abre o mesmo editor');
+});
+
+// --- Etapa 2, A5 (P2, S1 a S3): fonte inteira com tira, onda e caixas dos trechos usados -----------------------------------
+
+/** Modo Fonte da fonte `main` (12 s, usada em 2 a 6 pelo segmento 1), com tira e picos simulados pelo servidor. */
+async function sourceOverviewScenario() {
+  const fetched = [];
+  const wrapFetch = base => async (url, options) => {
+    if (url.startsWith('/api/source/strip')) {
+      fetched.push(url);
+      return new Response(new Uint8Array([0xff, 0xd8]), { headers: { 'X-Editor-Tiles': '4', 'X-Editor-Tile-Width': '96', 'X-Editor-Tile-Height': '54' } });
+    }
+    if (url.startsWith('/api/source/peaks')) {
+      fetched.push(url);
+      return new Response(JSON.stringify({ ok: true, data: { buckets: 6, peaks: [10, 200, 30, 40, 250, 0], has_audio: true } }));
+    }
+    if (url.startsWith('/api/source/selection')) return new Response(JSON.stringify({ ok: true, data: { text: 't', status: 'used',
+      source_kind: 'video', start_s: 2, end_s: 6, duration_s: 4, start_timecode: '', end_timecode: '', duration_timecode: '', parts: [] } }));
+    return base(url, options);
+  };
+  const plan = timelinePlan();
+  plan.sources = [{ id: 'main', kind: 'video', duration_s: 12, frame_rate: 25, available: true, used_count: 1, used_parts: 1,
+    used_fraction: 0.3333, width: 320, height: 180,
+    uses: [{ kind: 'segment', index: 1, source_in_s: 2, source_out_s: 6, start_s: 0, end_s: 4, loop: false }] }];
+  const storage = new Map();
+  const sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key) };
+  const scenario = await hoverScenario(plan, { realColors: true, wrapFetch,
+    extraGlobals: { createImageBitmap: async () => ({ bitmap: true }), sessionStorage } });
+  const body = new FakeElement('body');
+  body.append = (...items) => { for (const item of items) { item.remove = () => { body.children = body.children.filter(child => child !== item); }; body.children.push(item); } };
+  scenario.env.document.body = body;
+  const sources = await scenario.load('sources.js');
+  sources.chooseSource('main');
+  await settle(60);
+  const ops = scenario.flush();
+  const laneY = name => drawnTexts(ops).find(([text]) => text === name)?.[1];
+  const fire = (type, x, y, extra = {}) => scenario.canvas.dispatchEvent(Object.assign(new Event(type),
+    { clientX: x, clientY: y, button: 0, pointerId: 1, ...extra }));
+  return { ...scenario, fetched, ops, laneY, fire, body, requests: await scenario.load('requests.js') };
+}
+
+test('modo Fonte: sair dele para a fila das tiras e voltar retoma só o que falta (2026-11-29)', async () => {
+  // A fila das tiras seguia depois de voltar à Montagem e disputava a CPU com a revisão (S04E52, 28 fontes HEVC).
+  const fetched = []; let release = null;
+  const gate = new Promise(resolve => { release = resolve; });
+  const wrapFetch = base => async (url, options) => {
+    if (url.startsWith('/api/source/strip')) {
+      fetched.push(url.split('&')[0]);
+      if (fetched.length === 1) await gate;
+      return new Response(new Uint8Array([0xff, 0xd8]), { headers: { 'X-Editor-Tiles': '4', 'X-Editor-Tile-Width': '96', 'X-Editor-Tile-Height': '54' } });
+    }
+    if (url.startsWith('/api/source/peaks')) return new Response(JSON.stringify({ ok: true, data: { buckets: 6, peaks: [1, 2, 3, 4, 5, 6], has_audio: true } }));
+    return base(url, options);
+  };
+  const plan = timelinePlan();
+  const video = id => ({ id, kind: 'video', duration_s: 12, frame_rate: 25, available: true, used_count: 0, used_parts: 0,
+    used_fraction: 0, width: 320, height: 180, uses: [] });
+  plan.sources = [video('a'), video('b'), video('c')];
+  const scenario = await hoverScenario(plan, { realColors: true, wrapFetch, extraGlobals: { createImageBitmap: async () => ({ bitmap: true }) } });
+  const sources = await scenario.load('sources.js');
+  sources.chooseSource('a');
+  await settle(20);
+  assert.deepEqual(fetched, ['/api/source/strip?source_id=a'], 'a fonte aberta é pedida primeiro');
+  sources.setMode('assembly');
+  release();
+  await settle(40);
+  assert.deepEqual(fetched, ['/api/source/strip?source_id=a'], 'fora do modo Fonte nenhuma tira nova é pedida');
+  sources.setMode('source');
+  await settle(60);
+  assert.deepEqual([...fetched].sort(), ['/api/source/strip?source_id=a', '/api/source/strip?source_id=b',
+    '/api/source/strip?source_id=c'], 'a volta pede só as que faltavam, sem repetir a já carregada');
+});
+
+test('P2: no modo Fonte a faixa mostra a tira de quadros, a onda embaixo e o aproveitamento na dica (S3)', async () => {
+  const scenario = await sourceOverviewScenario();
+  assert.ok(scenario.fetched.some(url => url.startsWith('/api/source/strip?source_id=main')));
+  assert.ok(scenario.fetched.some(url => url.startsWith('/api/source/peaks?source_id=main')));
+  const tiles = scenario.ops.filter(op => op[0] === 'drawImage');
+  assert.equal(tiles.length, 4, 'um drawImage por quadro da tira');
+  assert.deepEqual(tiles.map(op => op[2]), [0, 96, 192, 288], 'cada quadro sai do seu lugar no mosaico');
+  assert.ok(scenario.laneY('Vídeo') !== undefined && scenario.laneY('Áudio') !== undefined, 'tira e onda em faixas próprias');
+  assert.equal(scenario.env.nodes.get('tl-title').textContent, 'Fonte inteira');
+  assert.match(scenario.env.nodes.get('tl-hint').textContent, /^main · 00:00:12:00 · 1 trecho na montagem · 33% aproveitado/);
+});
+
+test('P2: arrastar a borda de saída da caixa vira "Expandir" e entra nos pedidos com a janela de origem e a nova', async () => {
+  const scenario = await sourceOverviewScenario();
+  const y = scenario.laneY('Vídeo');
+  scenario.fire('pointerdown', xAtSeconds(6), y);
+  scenario.fire('pointermove', xAtSeconds(7.5), y, { ctrlKey: true });
+  assert.ok(drawnTexts(scenario.flush()).some(([text]) => text === '+1.520 s' || text === '+1.480 s' || text === '+1.500 s'),
+    'a diferença aparece junto da borda');
+  scenario.fire('pointerup', xAtSeconds(7.5), y, { ctrlKey: true });
+  const menu = scenario.body.children[0];
+  assert.match(menu.className, /ctx-adjust/);
+  assert.equal(menu.children[0].children[0].textContent, 'Expandir');
+  const add = menu.children.find(node => node.className === 'ctx-row').children[0];
+  add.dispatchEvent(new Event('click'));
+  const [request] = scenario.requests.requestList();
+  assert.equal(request.title, 'Expandir');
+  const { to_out: toOut, ...rest } = plain(request.payload);
+  assert.deepEqual(rest, { action: 'adjust', target: 'source_use', source_id: 'main', kind: 'segment', index: 1, from_in: 2, from_out: 6, to_in: 2 });
+  assert.ok(Math.abs(toOut - 7.5) <= 1 / 25 + 1e-9, `a saída nova fica no quadro sob o ponteiro (${toOut})`);
+  assert.equal(Math.abs(request.payload.to_out * 25 - Math.round(request.payload.to_out * 25)) < 1e-6, true, 'preso a quadro');
+});
+
+test('P2: pelo teclado a caixa escolhida anda um quadro por seta, Tab troca a borda e Esc desfaz sem pedido', async () => {
+  const scenario = await sourceOverviewScenario();
+  const y = scenario.laneY('Vídeo');
+  scenario.fire('pointerdown', xAtSeconds(4), y);
+  scenario.fire('pointerup', xAtSeconds(4), y);
+  const key = (name, extra = {}) => scenario.canvas.dispatchEvent(Object.assign(new Event('keydown'),
+    { key: name, preventDefault() {}, ...extra }));
+  key('Tab');
+  key('ArrowLeft', { shiftKey: true });
+  key('Enter');
+  const menu = scenario.body.children[0];
+  assert.equal(menu.children[0].children[0].textContent, 'Expandir');
+  assert.match(menu.children[0].children[1].textContent, /entrada 2\.000 s → 1\.600 s \(\+0\.400 s\)/);
+  menu.children.find(node => node.className === 'ctx-row').children[1].dispatchEvent(new Event('click'));
+  assert.equal(scenario.requests.requestList().length, 0, 'Desfazer não adiciona');
+});
+
+// --- Etapa 2, A6 (S4 e S5): andamento da sonoridade e situação de cada plano --------------------------------------------
+
+test('S4: o andamento da medição chega a cada consulta e o validador aceita só nulo ou 0 a 1', { timeout: PRELOAD_TIMEOUT_MS }, async () => {
+  FakeMediaSource.instances=[];const clock=manualTimers();let progress=0.12;const calls=[];
+  const server=reviewServer({audio:true,status:()=>({...statusData({preparing:true,measuring:true}),measuring_progress:progress})});
+  const fetch=async(url,opts)=>url.startsWith('/api/review/audio')?new Response(null,{status:204}):server.fetch(url,opts);
+  const load=await modules({...browserGlobals(fetch),setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout});
+  const review=await load('review.js'),video=new FakeVideo();
+  const controller=review.createReviewPlayer({video,onMeasuring:(value,share)=>calls.push([value,share])});
+  try {
+    await controller.open({plan_sha256:'a',sources_fingerprint:'b',res:'1/2'},0);await tick(8);
+    progress=0.57;await clock.fire();await tick(8);
+    assert.deepEqual(calls.slice(0,2),[[true,0.12],[true,0.57]],'cada consulta leva o andamento novo ao player');
+  } finally {await controller.dispose();}
+  for (const bad of [-0.1, 1.5, 'meio']) {
+    const loadBad=await modules(browserGlobals(async()=>new Response(JSON.stringify({ok:true,data:{...statusData({}),measuring_progress:bad}}))));
+    await assert.rejects((await loadBad('api.js')).getReviewStatus('L',0),/inválidos/,`recusa ${bad}`);
+  }
+});
+
+test('S5: o seletor mostra a proporção e a situação da aprovação de cada plano pronto', async () => {
+  const page = await planPage({ entries: [
+    { name: null, state: 'ready', error: null, aspect_ratio: '16:9', approval: 'current' },
+    { name: 'a', state: 'ready', error: null, aspect_ratio: '9:16', approval: 'stale' },
+    { name: 'b', state: 'invalid', error: { code: 'PLAN_INVALID', message: 'x' }, aspect_ratio: null, approval: 'none' },
+  ] });
+  assert.deepEqual(page.texts(), ['Raiz (plan.json) · 16:9 · aprovado', 'a · 9:16 · aprovação desatualizada', 'b, inválido']);
+});
+
+test('P4: a etiqueta do ímã concorda com o item: "fim da legenda", "início do segmento"', async () => {
+  const scenario = await hoverScenario(timelinePlan(), { realColors: true });
+  scenario.flush();
+  const fire = (type, x, extra = {}) => scenario.canvas.dispatchEvent(Object.assign(new Event(type),
+    { clientX: x, clientY: 200, button: 0, pointerId: 1, shiftKey: true, ...extra }));
+  // A legenda 1 vai de 0,5 a 1,5 s; 3 px depois do fim dela cai no raio do ímã.
+  fire('pointerdown', xAtSeconds(0.1));
+  fire('pointermove', xAtSeconds(1.5) + 3);
+  assert.ok(drawnTexts(scenario.flush()).some(([text]) => text === 'fim da legenda 1 · 00:00:01:12'));
+  fire('pointerup', xAtSeconds(1.5) + 3);
 });

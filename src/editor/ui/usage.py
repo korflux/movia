@@ -17,6 +17,11 @@ Mapeamento fonte para montagem de cada uso: linear (`montagem = início do uso n
 na fonte)`) para segmento, camada de vídeo e trilha sem repetição. A trilha com `loop` repete o recorte na
 janela de áudio, então o uso aponta para a janela inteira (`loop` verdadeiro) e a posição exata de cada
 repetição não é informada.
+
+Trilha de `audio_tracks` (phase 17): uso `track`, com `index` da trilha em `audio_tracks[]` (base 1), `role` e a janela
+dela na timeline (`start_s` e `end_s`), lida da trilha validada (`validation["audio_tracks"]`, com `in_s` e `out_s`
+da fonte já resolvidos). Sem `loop` o mapeamento é linear; com `loop` a fonte usada é `in_s` a `out_s` (a repetição
+inteira) e a montagem aponta a janela da trilha. A fonte de uma trilha não precisa aparecer em nenhum segmento.
 ponytail: o uso de uma trilha em `loop` aponta para a janela inteira de áudio do segmento, listar cada
 repetição quando o operador precisar saber em qual volta uma parte da fonte toca.
 """
@@ -27,8 +32,8 @@ from collections.abc import Mapping
 from typing import Any
 
 
-USE_KIND_RANK = {"segment": 0, "audio": 1, "layer": 2}
-"""Ordem de exibição dos usos que começam no mesmo ponto da fonte: vídeo do segmento, áudio, camada."""
+USE_KIND_RANK = {"segment": 0, "audio": 1, "layer": 2, "track": 3}
+"""Ordem de exibição dos usos que começam no mesmo ponto da fonte: vídeo do segmento, áudio, camada e trilha."""
 
 _PRECISION = 6
 """Casas decimais dos tempos, a precisão da timeline de `plan validate`."""
@@ -42,10 +47,14 @@ def _use(
     start_s: float,
     end_s: float,
     loop: bool = False,
+    role: str | None = None,
 ) -> dict[str, Any]:
-    """Um uso: de onde da fonte (`source_*`) para onde da montagem (`start_s`, `end_s`), arredondado a 6 casas."""
+    """Um uso: de onde da fonte (`source_*`) para onde da montagem (`start_s`, `end_s`), arredondado a 6 casas.
 
-    return {
+    `role` só existe no uso `track` (a chave não aparece nos demais, então o estado de plano sem trilhas é o de antes).
+    """
+
+    use = {
         "kind": kind,
         "index": index,
         "source_in_s": round(source_in_s, _PRECISION),
@@ -54,13 +63,16 @@ def _use(
         "end_s": round(end_s, _PRECISION),
         "loop": loop,
     }
+    if role is not None:
+        use["role"] = role
+    return use
 
 
 def source_uses(document: Mapping[str, Any], validation: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Usos por `source_id`, cada lista ordenada pelo início na fonte (vídeo do segmento, áudio e camada em empate).
 
-    `kind` é `segment` (vídeo do segmento `index`, base 1), `audio` (trilha do segmento `index`) ou `layer`
-    (camada de vídeo `index` de `layers[]`, base 1). Fontes sem uso ficam fora do resultado, e imagem estática
+    `kind` é `segment` (vídeo do segmento `index`, base 1), `audio` (trilha do segmento `index`), `layer`
+    (camada de vídeo `index` de `layers[]`, base 1) ou `track` (trilha `index` de `audio_tracks[]`, base 1, com `role`). Fontes sem uso ficam fora do resultado, e imagem estática
     nunca tem uso (camada de imagem não lê um intervalo da fonte).
     """
 
@@ -94,16 +106,42 @@ def source_uses(document: Mapping[str, Any], validation: Mapping[str, Any]) -> d
                     float(layer["start_s"]), float(layer["end_s"]),
                 )
             )
+    for index, track in enumerate(validation.get("audio_tracks") or [], start=1):
+        uses.setdefault(str(track["source_id"]), []).append(
+            _use(
+                "track", index, float(track["in_s"]), float(track["out_s"]),
+                float(track["start_s"]), float(track["end_s"]), bool(track["loop"]), str(track["role"]),
+            )
+        )
     for source_uses_list in uses.values():
         source_uses_list.sort(key=lambda use: (use["source_in_s"], use["source_out_s"], USE_KIND_RANK[use["kind"]], use["index"]))
     return uses
+
+
+def coverage(uses: list[dict[str, Any]], duration_s: float) -> tuple[int, float]:
+    """Trechos da fonte que a montagem lê, unidos, e a fração da duração que eles cobrem (S3: "3 trechos · 26% aproveitado").
+
+    Usos que se cruzam ou se tocam (o vídeo e o áudio do mesmo segmento) contam como um trecho só; a fração vai de 0 a 1,
+    arredondada a 4 casas, e uma fonte sem duração vale 0.
+    """
+
+    merged: list[list[float]] = []
+    for use in sorted(uses, key=lambda item: (item["source_in_s"], item["source_out_s"])):
+        if merged and use["source_in_s"] <= merged[-1][1] + 1e-6:
+            merged[-1][1] = max(merged[-1][1], use["source_out_s"])
+        else:
+            merged.append([use["source_in_s"], use["source_out_s"]])
+    if duration_s <= 0:
+        return len(merged), 0.0
+    covered = sum(max(0.0, min(end, duration_s) - max(start, 0.0)) for start, end in merged)
+    return len(merged), round(min(1.0, covered / duration_s), 4)
 
 
 def used_count(uses: list[dict[str, Any]]) -> int:
     """Quantas vezes a fonte é usada: segmentos e camadas distintos que a leem, contados uma vez cada.
 
     O vídeo e o áudio do mesmo segmento (o `keep` comum) são um uso só, senão toda fonte de câmera
-    apareceria como usada o dobro das vezes.
+    apareceria como usada o dobro das vezes. Trilhas de `audio_tracks` contam cada uma.
     """
 
-    return len({("layer" if use["kind"] == "layer" else "segment", use["index"]) for use in uses})
+    return len({(use["kind"] if use["kind"] in {"layer", "track"} else "segment", use["index"]) for use in uses})

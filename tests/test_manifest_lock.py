@@ -341,8 +341,12 @@ class CleanVersusWritersTests(unittest.TestCase):
         real_rmdir = os.rmdir
 
         def rmdir_with_a_link(path, *args, **kwargs):
-            (cache / "7091589F179F0CEC41E9F943BE3ADE18.MP4.tmp").write_bytes(b"x")  # faz o rmdir falhar
-            os.link(victim, cache / ".owner")
+            # O arquivo alheio e o link aparecem uma vez; o `rmdir` da limpeza repete a falha de pasta não vazia
+            # (`_rmdir_settling`), e o invasor não refaz o que já está lá.
+            stranger = cache / "7091589F179F0CEC41E9F943BE3ADE18.MP4.tmp"
+            if not stranger.exists():
+                stranger.write_bytes(b"x")  # faz o rmdir falhar
+                os.link(victim, cache / ".owner")
             return real_rmdir(path, *args, **kwargs)
 
         with patch.object(review.os, "rmdir", rmdir_with_a_link):

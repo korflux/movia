@@ -227,7 +227,8 @@ class PhaseTwoFlowTests(unittest.TestCase):
             approval_document = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
             self.assertEqual(approval_document["plan_sha256"], plan["data"]["plan_sha256"])
             self.assertEqual(len(approval_document["sources"]), 69)
-            self.assertEqual(approval_document["schema_version"], 2)
+            # O plano tem texto: registro v3 (fontes tipográficas e `.cube` vinculados, phase 21).
+            self.assertEqual(approval_document["schema_version"], 3)
             self.assertNotIn("preview_sha256", approval_document)
 
             full = assert_json_success(

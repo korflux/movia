@@ -1,5 +1,7 @@
 # Preparar as fontes para o editor
 
+**Caminho padrão:** `editor source normalize` converte qualquer arquivo que o FFmpeg decodifique numa fonte aceita, em `<workdir>\sources\derived\<id>`, sem alterar o original (ver `SKILL.md`, seção "Primeira execução e dependências"). As linhas manuais abaixo ficam para o diagnóstico e para casos que o comando não cobre, como dividir uma gravação acima dos tetos.
+
 Esta referência é lida quando o editor rejeita uma fonte (`MEDIA_UNSUPPORTED` em `analyze audio`, `extract frames` ou na renderização, ou `PLAN_INVALID` com "formato ou metadados compatíveis") ou quando o diagnóstico da seção 2 mostra que a fonte não cabe no contrato. Vídeos de câmera e de celular em HEVC (inclusive 10 bits) e em `.mov` **não precisam** deste passo: o editor os lê direto. A preparação serve ao que continua recusado (`.mkv` e outros contêineres, mais de um áudio, vídeo extra, legenda, codecs como VP9 e AV1, HEVC 4:2:2, 4:4:4 ou 12 bits) e resolve: com a cópia preparada, o editor aceita análise de áudio, extração de frames, transcrição com CUDA, validação e renderização.
 
 ## 1. O que o editor aceita
@@ -7,17 +9,17 @@ Esta referência é lida quando o editor rejeita uma fonte (`MEDIA_UNSUPPORTED` 
 | Item | Aceito |
 |---|---|
 | Contêiner | `.mp4` e `.mov` (o mesmo demuxer). `.mkv` e os demais são recusados pela extensão (`MEDIA_UNSUPPORTED`, "A extensão da fonte não é aceita") |
-| Vídeo | Um stream de vídeo real, H.264 (qualquer perfil) ou HEVC Main e Main 10 em `yuv420p` ou `yuv420p10le`. HEVC 4:2:2, 4:4:4, 12 bits e extensões de alcance (rext) são recusados com `MEDIA_UNSUPPORTED`; VP9, AV1 e MPEG-4 também |
+| Vídeo | Um stream de vídeo real, H.264 (qualquer perfil) ou HEVC Main e Main 10 em `yuv420p`, `yuv420p10le` ou `yuvj420p` (faixa cheia). HEVC 4:2:2, 4:4:4, 12 bits e extensões de alcance (rext) são recusados com `MEDIA_UNSUPPORTED`; VP9, AV1 e MPEG-4 também |
 | Áudio | **Exatamente um** stream AAC para `analyze audio`: nenhum ou mais de um recebe `MEDIA_UNSUPPORTED` ("deve conter exatamente um stream de áudio"). Fonte sem áudio funciona em `extract frames` e no plano com `mode: mute` e `tracks: []`. Fontes só de áudio: MP3 ou WAV PCM de 16 bits |
 | Streams extras | Trilhas de dados (`data`, como o timecode `tmcd` e a telemetria das câmeras) e miniatura anexada (`attached_pic`) são **ignoradas**. Legenda, anexo (`attachment`), segundo stream de vídeo real e miniatura anexada como primeiro stream de vídeo são recusados |
 | Saída | Sempre H.264/AAC `yuv420p` de 8 bits: o HEVC de 10 bits é convertido para 8 bits no render, no proxy e no PNG de frame |
-| HDR | HLG e PQ (BT.2020) **não** recebem tone mapping: a conversão para 8 bits sem ele deixa a imagem lavada. Avisar o usuário antes de usar essa fonte |
-| Tamanho | Até 4 GiB e 1 hora por arquivo, e vídeo de até 8.192 pixels por lado (`MEDIA_LIMIT_EXCEEDED` acima disso) |
+| HDR | HLG e PQ (BT.2020) entram direto e recebem tone mapping para SDR BT.709 no editor (`profile.hdr_tonemap`, ligado por padrão). Com ele desligado, ou com `input_lut`, a conversão para 8 bits é direta, a imagem pode sair lavada e o `plan validate` acrescenta o aviso `HDR_NOT_TONEMAPPED` com o `source_id` em `data.warnings` |
+| Tamanho | Até 64 GiB e 4 horas por arquivo, e vídeo de até 8.192 pixels por lado (`MEDIA_LIMIT_EXCEEDED` acima disso) |
 | Proporção | A do perfil direto (`fit: preserve`); outras proporções só com `fit: contain` ou `fit: crop` no segmento (ver `youtube-editing.md`, seção 1.4) |
 
 As câmeras DJI (HEVC de 10 bits, três streams de dados e uma miniatura MJPEG), os iPhone e muitos Android (HEVC em MOV ou MP4, às vezes com taxa de quadros variável) entram direto. Os testes de aceite usam fontes sintéticas (`.mp4` e `.mov`, 2688 × 1512 e 1920 × 1080, 8 e 10 bits, com `tmcd` e miniatura); a leitura de um bruto real de câmera sem conversão ainda precisa de confirmação com um arquivo real.
 
-ponytail: fonte HDR sai sem tone mapping, adicionar tone mapping no editor quando uma fonte HDR real precisar sair fiel; até lá avisar o usuário.
+Fonte HDR não precisa de preparação: o tone mapping é do editor (`hdr_tonemap`). Ele foi provado com fontes sintéticas PQ e HLG; a aparência com um bruto HDR real ainda precisa de confirmação na revisão.
 
 ## 2. Diagnóstico
 
@@ -30,23 +32,24 @@ ffprobe -v error -show_entries stream=index,codec_type,codec_name,profile,pix_fm
 Conferir:
 
 - `codec_name` do vídeo diferente de `h264` e de `hevc` (VP9, AV1, MPEG-4, ProRes): converter (seção 4);
-- `hevc` com `profile` fora de `Main` e `Main 10`, ou `pix_fmt` diferente de `yuv420p` e `yuv420p10le` (4:2:2, 4:4:4, 12 bits): converter. `yuv420p10le` em `hevc` Main 10 **não** precisa de conversão;
+- `hevc` com `profile` fora de `Main` e `Main 10`, ou `pix_fmt` diferente de `yuv420p`, `yuv420p10le` e `yuvj420p` (4:2:2, 4:4:4, 12 bits): converter. `yuv420p10le` em `hevc` Main 10 **não** precisa de conversão;
 - stream `data` (`tmcd`, telemetria) ou `mjpeg` com `attached_pic=1`: o editor os ignora e não precisam sair; legenda, `attachment` ou um segundo vídeo real: a conversão os descarta;
 - áudio que não seja `aac`, ou com mais de 2 canais: converter o áudio;
 - mais de um áudio (gravações de tela e de stream costumam ter 2 ou 3 faixas, uma por fonte de som): o editor recusa o MP4 com várias faixas, então perguntar ao usuário qual é a fala principal e mapear só essa;
-- `color_transfer` igual a `smpte2084` ou `arib-std-b67` (HDR): **avisar o usuário**. O editor lê a fonte, mas converte para 8 bits sem tone mapping e a imagem sai lavada. Um tone mapping prévio (por exemplo `zscale` e `tonemap` do FFmpeg) muda a aparência do vídeo, não foi testado com o editor e não se faz em silêncio;
+- `color_transfer` igual a `smpte2084` ou `arib-std-b67` (HDR): **não** precisa de conversão; o editor aplica o tone mapping (`hdr_tonemap`, padrão ligado) e o `plan validate` registra `hdr: true` e `tonemap: true`. Avisar o usuário que a aparência muda e conferir na revisão;
+- `pix_fmt` `yuvj420p` ou `color_range` `pc` (faixa cheia) e perfil log: **não** precisam de conversão. A faixa cheia vira faixa de TV no render, e a LUT do fabricante entra pelo plano (`sources[].input_lut`, ver `SKILL.md`), nunca por uma cópia convertida;
 - `r_frame_rate` diferente de `avg_frame_rate` (taxa variável, comum em celular): ver a seção 5.
 
-## 3. Pedir autorização
+## 3. Informar o usuário
 
-A conversão cria cópias novas. Antes de rodar, informar o usuário em linguagem comum:
+A conversão cria cópias novas. Ela não espera aceite, mas não se faz em silêncio: informar o usuário em linguagem comum:
 
 - quais arquivos serão convertidos e por quê (o editor não lê esse formato);
 - que os originais **não são alterados** e que as cópias ficam em `<workdir>\sources\`;
 - o custo: tempo (medido em um bruto 2,7K: cerca de 2 a 3 vezes o tempo real do vídeo) e disco (cerca de 24 GB por hora de vídeo em 2,7K);
 - que a cópia acrescenta uma geração de compressão, em qualidade praticamente transparente.
 
-Não converter sem esse aviso e sem o aceite.
+Não converter sem esse aviso. Uma escolha editorial (qual faixa de áudio é a fala principal, tone mapping que muda a aparência) continua sendo do usuário.
 
 ## 4. Conversão
 
@@ -81,7 +84,7 @@ Variações:
 ffmpeg -i "<origem>" -map 0:v:0 -map 0:a:0 -map_metadata -1 -c copy -write_tmcd 0 -movflags +faststart "<workdir>\sources\<id>.mp4"
 ```
 
-- **Fonte longa:** os limites são 4 GiB e 1 hora por arquivo preparado. Uma conversão a 52 a 56 Mb/s chega a 4 GiB em cerca de 10 minutos de vídeo 2,7K, e uma gravação de 1 hora (3621 s) passa do teto de duração mesmo sem converter. Dividir em partes, que saem nos quadros-chave (duração aproximada). Se a fonte já é H.264, a divisão **não recodifica** (testado num MKV 1080p60 de 1 hora, 10 GB):
+- **Fonte longa:** os limites são 64 GiB e 4 horas por arquivo preparado. Uma conversão a 52 a 56 Mb/s chega a 64 GiB em cerca de 2 h 40 min de vídeo 2,7K, e uma gravação acima de 4 horas passa do teto de duração mesmo sem converter. Dividir em partes, que saem nos quadros-chave (duração aproximada). Se a fonte já é H.264, a divisão **não recodifica** (testado num MKV 1080p60 de 1 hora, 10 GB):
 
 ```text
 ffmpeg -i "<origem>" -map 0:v:0 -map 0:a:0 -map_metadata -1 -c copy -write_tmcd 0 -f segment -segment_time 600 -reset_timestamps 1 -segment_format_options movflags=+faststart "<workdir>\sources\<id>_%03d.mp4"
@@ -93,7 +96,7 @@ Medido neste ambiente, num bruto DJI 2688 × 1512 HEVC de 10 bits com 54 s (ante
 
 ## 5. Taxa de quadros variável
 
-O editor aceita fontes de taxa variável, mas usa a taxa média como se fosse constante (num teste, uma fonte de média 19,55 quadros/s foi renderizada a 19,55). Para cortes na grade de quadros e sincronia confiáveis, converter para taxa constante usando a taxa média (`avg_frame_rate`) do `ffprobe`, acrescentando `-fps_mode cfr -r <taxa>` à linha da seção 4. Esta recomendação segue o comportamento padrão do FFmpeg e não foi validada com o editor.
+O editor aceita fontes de taxa variável, mas usa a taxa média como se fosse constante (num teste, uma fonte de média 19,55 quadros/s foi renderizada a 19,55). Quando `r_frame_rate` e `avg_frame_rate` diferem em mais de 1%, o `plan validate` marca a fonte com `variable_frame_rate` e avisa `SOURCE_VFR`. Para cortes na grade de quadros e sincronia confiáveis, converter com `editor source normalize`, que sai em taxa constante (provado em `tests/test_normalize_sources.py`). A detecção não pega quadros com tempos irregulares em torno da taxa nominal, porque a média continua igual.
 
 ## 6. Conferir a cópia
 

@@ -17,7 +17,7 @@
 // reabertura precisa passar por aqui para preservar a velocidade.
 //
 import * as api from "./api.js";
-import { createReviewPlayer } from "./review.js";
+import { createReviewPlayer, failureMessage, failureTag } from "./review.js";
 import { toast } from "./status.js";
 import {
   activeSource,
@@ -51,11 +51,18 @@ const dom = {
   video: document.getElementById("video"),
   scrub: document.getElementById("scrub"),
   proxyBadge: document.getElementById("proxy-badge"),
+  aspect: document.getElementById("player-aspect"),
   audioLabel: document.getElementById("player-audio-label"),
   audioName: document.getElementById("player-audio-name"),
   spinner: document.getElementById("spinner"),
   reviewStatus: document.getElementById("review-status"),
   loudnessNotice: document.getElementById("loudness-notice"),
+  loudnessText: document.getElementById("loudness-text"),
+  loudnessIcon: document.getElementById("loudness-icon"),
+  loudnessProgress: document.getElementById("loudness-progress"),
+  loudnessPercent: document.getElementById("loudness-percent"),
+  loudnessBar: document.getElementById("loudness-bar"),
+  colorNotice: document.getElementById("color-notice"),
   error: document.getElementById("player-error"),
   errorText: document.getElementById("player-error-text"),
   retry: document.getElementById("player-retry"),
@@ -148,10 +155,20 @@ const review = createReviewPlayer({
     state.preloadRanges = ranges;
     emit("review");
   },
-  // Phase 15: enquanto o servidor mede a sonoridade (ganho da full) o áudio sai mudo; o aviso fica visível até a medição
-  // terminar, quando a revisão reabre o áudio sozinha. Só vale na Montagem, como os demais avisos da revisão.
-  onMeasuring(measuring) {
+  // Phase 15 e UI-04 (2.23.0): enquanto o servidor mede a sonoridade (ganho da full) o áudio sai mudo até a estimativa e
+  // depois com ela (`provisional`); o aviso fica visível até a medição terminar e diz em qual dos dois estados o áudio está.
+  // Só vale na Montagem, como os demais avisos da revisão.
+  onMeasuring(measuring, progress = null, provisional = false) {
     dom.loudnessNotice.hidden = !(measuring && state.mode === "assembly");
+    dom.loudnessText.textContent = provisional
+      ? "Confirmando sonoridade. O áudio toca com o ganho estimado."
+      : "Medindo sonoridade. O áudio fica mudo até a estimativa.";
+    dom.loudnessIcon.setAttribute("href", provisional ? "#i-volume" : "#i-volume-off");
+    // S4: o percentual e a barra de andamento, quando o servidor já informa (antes da primeira passada, só o aviso).
+    const percent = measuring && typeof progress === "number" ? Math.round(progress * 100) : null;
+    dom.loudnessProgress.hidden = percent === null;
+    dom.loudnessPercent.textContent = percent === null ? "" : `${percent}%`;
+    dom.loudnessBar.style.width = `${percent ?? 0}%`;
   },
 });
 
@@ -202,6 +219,35 @@ function renderProxyBadge() {
   dom.proxyBadge.hidden = !(state.res !== "full" && sources.some((source) => source.kind === "video" && source.proxy));
 }
 
+/**
+ * Canto superior esquerdo do player: na Montagem, a proporção e o tamanho da full ("16:9 · 1920×1080", da visão validada
+ * pelo servidor); no modo Fonte, o nome da fonte aberta (a visão não traz as dimensões de cada fonte).
+ */
+function renderAspect() {
+  let text = "";
+  if (state.mode === "assembly") {
+    const profile = state.plan?.profile;
+    if (profile) text = `${profile.aspect_ratio} · ${profile.full_width}×${profile.full_height}`;
+  } else {
+    text = activeSource()?.id ?? "";
+  }
+  dom.aspect.hidden = text === "";
+  dom.aspect.textContent = text;
+}
+
+/**
+ * O aviso de cor aproximada aparece na Montagem, numa fração (1/2, 1/3, 1/4), quando o plano usa LUT (`uses_lut`, calculado
+ * pelo servidor): a fração aplica a LUT sobre a cópia leve e a imagem é só aproximada, e o Full é a cor exata. A decisão "tem
+ * LUT" é do servidor; só "fração diferente de full" é estado do player. Exportada para o teste.
+ */
+export function colorNoticeVisible(plan, mode, res) {
+  return mode === "assembly" && Boolean(plan?.uses_lut) && res !== "full";
+}
+
+function renderColorNotice() {
+  dom.colorNotice.hidden = !colorNoticeVisible(state.plan, state.mode, state.res);
+}
+
 const EMPTY_MESSAGES = {
   loading: "Carregando o plano…",
   missing: "Nenhum plano neste trabalho. Peça à IA para montar o plano.",
@@ -222,6 +268,8 @@ function emptyMessage() {
 /** Selo de proxy, mensagem central e rótulo da fonte só de áudio; somem sozinhos quando o contexto muda. */
 function renderContext() {
   renderProxyBadge();
+  renderAspect();
+  renderColorNotice();
   const message = emptyMessage();
   dom.empty.hidden = message == null;
   dom.empty.textContent = message ?? "";
@@ -372,7 +420,9 @@ async function showReviewFrame(t, playAfter) {
       const wasPlaying = state.playing;
       state.playing = false;
       streamStart = null;
-      showError("playback", error instanceof api.ApiError ? error.message : "Não foi possível preparar a reprodução.");
+      // Erro da API já traz a mensagem segura do servidor; o do navegador ganha a etapa e a etiqueta (`failureTag`).
+      showError("playback", error instanceof api.ApiError ? error.message
+        : failureMessage("Não foi possível preparar a reprodução.", "abertura", error));
       if (wasPlaying) emit("play");
       refreshSpinner();
     }
@@ -403,6 +453,7 @@ function abandonStream() {
   video.load();
   dom.reviewStatus.hidden = true;
   dom.loudnessNotice.hidden = true;
+  renderColorNotice();
   refreshSpinner();
 }
 
@@ -439,7 +490,7 @@ function startStream(t) {
   video.src = currentStreamUrl(streamStart);
   video.play().catch((error) => {
     // AbortError acontece quando um stream novo troca o `src`: o evento é de um stream antigo.
-    if (mine === generation && error?.name !== "AbortError") failPlayback();
+    if (mine === generation && error?.name !== "AbortError") failPlayback(`reprodução: ${failureTag(error)}`);
   });
   // O primeiro quadro apresentado encerra o carregamento e tira o overlay; `playing` cobre a página oculta,
   // onde o navegador não apresenta quadros.
@@ -473,18 +524,21 @@ function resume() {
   emit("play");
   dom.scrub.hidden = true;
   video.play().catch((error) => {
-    if (error?.name !== "AbortError") failPlayback();
+    if (error?.name !== "AbortError") failPlayback(`reprodução: ${failureTag(error)}`);
   });
   scheduleTick();
 }
 
-/** Para a reprodução por falha: mantém o cursor e mostra o erro inline com "Tentar de novo". */
-function failPlayback() {
+/**
+ * Para a reprodução por falha: mantém o cursor e mostra o erro inline com "Tentar de novo". `detail` diz a etapa e a
+ * etiqueta (`failureTag`: o nome do erro do `play()` ou o código do `MediaError` do `<video>`), nunca a mensagem.
+ */
+function failPlayback(detail = null) {
   const wasPlaying = state.playing;
   state.playing = false;
   stopAt = null;
   abandonStream();
-  showError("playback", "Não foi possível reproduzir este trecho.");
+  showError("playback", detail ? `Não foi possível reproduzir este trecho. (${detail})` : "Não foi possível reproduzir este trecho.");
   if (wasPlaying) emit("play");
 }
 
@@ -533,7 +587,7 @@ export function play() {
     if (reviewStarted && Math.abs(video.currentTime - at) < 0.5 / rate) {
       state.playing = true;
       emit("play");
-      review.play().catch(() => failPlayback());
+      review.play().catch((error) => failPlayback(`reprodução: ${failureTag(error)}`));
       scheduleTick();
     } else startStream(at);
     return;
@@ -880,7 +934,7 @@ video.addEventListener("ended", () => {
     retries += 1;
     startStream(snap(t, fps(), duration()));
   } else if (prematurely) {
-    failPlayback();
+    failPlayback("fim antecipado do vídeo");
   } else {
     // Fim da timeline: o player para no último quadro (F3, passo 6).
     state.playing = false;
@@ -900,7 +954,7 @@ video.addEventListener("error", () => {
     retries += 1;
     startStream(snap(mediaTime(), fps(), duration()));
   } else {
-    failPlayback();
+    failPlayback(`vídeo: MediaError ${video.error?.code ?? "?"}`);
   }
 });
 
@@ -935,7 +989,10 @@ on("status", (detail) => {
     if (reviewRecoveryKey !== key) { reviewRecoveryKey = key; restartAfterChange(); }
   }
 });
-on("res", renderProxyBadge);
+on("res", () => {
+  renderProxyBadge();
+  renderColorNotice();
+});
 on("context", resetContext);
 renderTransport();
 renderContext();

@@ -1,11 +1,13 @@
-// Sonda da revisão durante a medição do ganho de normalização (phase 15, A27 e A28): abre a página real no Chrome
-// headless por CDP, observa o aviso "medindo sonoridade", move o cursor, aperta o play e acompanha a entrada do áudio
-// quando a medição termina, sem recarregar a página.
+// Sonda da revisão durante a medição do ganho de normalização (phase 15, A27 e A28; UI-04, 2.23.0): abre a página real
+// no Chrome headless por CDP, observa o aviso "medindo sonoridade" com o áudio mudo, move o cursor, aperta o play,
+// acompanha a entrada do áudio com o ganho estimado ("confirmando sonoridade", aviso ainda visível) e o fim da medição,
+// sem recarregar a página.
 //
 // Uso: node loudness_probe.mjs --url <url com token> --shots <pasta> [--chrome <caminho>] [--wait-s <segundos>]
-// Saída: um objeto JSON em stdout, `{ok: true, measuring: {...}, released: {...}, console: [...]}`, ou `ok: false`
-// com `error` e exit 1. Grava `a27-medindo-sonoridade.png` (aviso na tela, medição em curso) e
-// `a28-audio-liberado.png` (aviso sumido, áudio tocando) em `--shots`.
+// Saída: um objeto JSON em stdout, `{ok: true, measuring: {...}, estimated: {...}, released: {...}, console: [...]}`, ou
+// `ok: false` com `error` e exit 1. Grava `a27-medindo-sonoridade.png` (aviso na tela, áudio mudo),
+// `a27-audio-estimado.png` (aviso de confirmação, áudio tocando com a estimativa) e `a28-audio-liberado.png` (aviso
+// sumido, áudio tocando) em `--shots`.
 //
 // Decisões:
 // - Mesmo método de `layout_probe.mjs` (Chrome headless, CDP pelo WebSocket global do Node, perfil temporário descartado,
@@ -13,7 +15,7 @@
 // - "Sem recarregar": a página recebe um marcador em `window` antes da medição acabar; se o marcador sobrevive ao fim dela,
 //   a página não foi recarregada (a reabertura do áudio acontece no controlador da revisão, não por navegação).
 // - "Áudio tocando": `webkitAudioDecodedByteCount` do `<video>` (Chrome) sai de zero só quando o decodificador recebe áudio;
-//   durante a medição ele fica em zero porque o servidor responde 204 à rota de áudio.
+//   antes da estimativa ele fica em zero porque o servidor responde 204 à rota de áudio.
 // - O play é acionado por `Runtime.evaluate` com `userGesture`, o que libera a reprodução com som no Chrome headless.
 
 import { spawn } from "node:child_process";
@@ -200,8 +202,22 @@ async function main() {
     const whileMeasuring = await evaluate(SNAPSHOT);
     await evaluate(`document.getElementById('btn-play').click()`, true);
     await waitFor(() => evaluate(`!document.getElementById('video').paused`), 30_000, "o play começar");
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    const playingMuted = await evaluate(SNAPSHOT);
+
+    // UI-04: a estimativa no PCM chega antes das passadas do AAC; o aviso muda de texto e o áudio entra com ela, com a
+    // medição ainda em curso.
+    await waitFor(
+      () => evaluate(`document.getElementById('loudness-notice').textContent.includes('Confirmando sonoridade')`),
+      options.waitMs,
+      "o áudio entrar com o ganho estimado",
+    );
+    // Espera por estado, não por tempo (registro de 2026-11-15): sob carga a reabertura do áudio ainda não religou o play.
+    await waitFor(
+      () => evaluate(`(() => { const v = document.getElementById('video'); return (v.webkitAudioDecodedByteCount ?? 0) > 0 && !v.paused; })()`),
+      60_000,
+      "o áudio estimado começar a tocar",
+    );
+    const estimated = await evaluate(SNAPSHOT);
+    const estimatedShot = await shot("a27-audio-estimado.png");
 
     // Quando a medição termina o aviso some, o áudio entra e a página continua a mesma.
     await waitFor(
@@ -210,7 +226,7 @@ async function main() {
       "o aviso de medição sumir",
     );
     await waitFor(
-      () => evaluate(`(document.getElementById('video').webkitAudioDecodedByteCount ?? 0) > 0`),
+      () => evaluate(`(() => { const v = document.getElementById('video'); return (v.webkitAudioDecodedByteCount ?? 0) > 0 && !v.paused; })()`),
       60_000,
       "o áudio começar a tocar",
     );
@@ -220,7 +236,8 @@ async function main() {
     process.stdout.write(
       JSON.stringify({
         ok: true,
-        measuring: { atStart, movedAt, whileMeasuring, playingMuted, screenshot: measuringShot },
+        measuring: { atStart, movedAt, whileMeasuring, screenshot: measuringShot },
+        estimated: { ...estimated, screenshot: estimatedShot },
         released: { ...released, screenshot: releasedShot },
         console: consoleMessages,
       }),

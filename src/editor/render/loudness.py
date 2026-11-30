@@ -7,14 +7,23 @@ abaixo do alvo no episódio de referência (S04E44), então o alvo agora é um g
 `ffmpeg_graph._audio_processing_filters`) calculado medindo o resultado de verdade.
 
 Fluxo da malha (`solve_gain`, sem FFmpeg, é a regra pura; `measure_gain` liga ela ao FFmpeg):
-1. mede o áudio do plano com ganho 0 dB (a cadeia inteira: mix, limiter se houver, AAC);
+1. mede o áudio do plano num ganho inicial (a cadeia inteira: mix, limiter se houver, AAC);
 2. corrige o ganho pelo delta medido até o alvo, no máximo `MAX_CORRECTIONS` vezes depois da primeira medição, usando a
    inclinação observada entre as duas últimas medições (a resposta do limiter ao ganho é côncava: perto do platô a
    correção pelo delta puro subestimaria);
 3. devolve a melhor medição, nunca um ganho que não foi medido: a sonoridade informada é a do ganho aplicado.
 
-Medição: o áudio do plano (`build_review_audio_graph`, o mesmo mix da full e da preview) é codificado em AAC 192k, como na
-full, e o AAC é medido a 192 kHz com `ebur128=peak=true` (pico real entre amostras). O pico vem do AAC e não do PCM
+Velocidade (2026-11-27): o mix (`build_review_audio_graph(processed=False)`: fontes, janelas, `aeval` dos pontos e do
+ducking, `amix`) é gravado UMA vez em PCM float (`render_mix`), e toda passada lê esse arquivo e aplica só o ganho e o
+limiter (`ffmpeg_graph.audio_processing_graph`), com o mesmo PCM do grafo inteiro, byte a byte
+(`tests/test_loudness.py`, `RecordedMixTests`). O ganho inicial do passo 1 sai de uma estimativa: a mesma `solve_gain` sobre
+`measure_mix`, que mede o PCM sem codificar AAC (o encoder é a parte cara). Num plano sintético de 10 min com limiter e
+trilha de pontos, a medição caiu de 111 s (4 passadas do AAC a partir de 0 dB) para 55 s (1 passada do AAC). A estimativa
+nunca vira resultado. Desde 2026-11-29, com limiter a estimativa parte do mix medido antes do limiter e dispensa o pico
+real (ver `measure_gain`), e nenhuma malha mede duas vezes o mesmo ganho (`solve_gain`).
+
+Medição: o áudio do plano (o mix gravado mais o ganho e o limiter, a mesma cadeia da full e da preview) é codificado em AAC
+192k, como na full, e o AAC é medido a 192 kHz com `ebur128=peak=true` (pico real entre amostras). O pico vem do AAC e não do PCM
 porque o encoder acrescenta 1,4 a 2,6 dB de pico sobre o PCM que recebe (phase 10), e sem limiter nada no grafo o contém.
 Com limiter a margem de 4 dB (`ffmpeg_graph.LIMITER_MARGIN_DB`) não basta com o limiter muito empurrado: no S04E44, alvo -9
 LUFS e teto -2,5 dBFS, o ganho de +30 dB deu pico real de -1,5 dBFS no AAC, 1 dB acima do teto (excesso de 5 dB sobre o
@@ -37,7 +46,7 @@ Alvo inalcançável (D3): sem limiter o ganho é limitado para o pico real do MP
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -55,6 +64,8 @@ from .ffmpeg_graph import (
     FfmpegGraph,
     MIXED_AUDIO_RATE_HZ,
     _number,
+    audio_processing_graph,
+    batched_audio_inputs,
     build_review_audio_graph,
     validated_audio_gain_db,
 )
@@ -179,20 +190,24 @@ def solve_gain(
     target_lufs: float,
     peak_ceiling_dbfs: float | None,
     peak_follows_gain: bool = True,
+    initial_gain_db: float = 0.0,
 ) -> LoudnessGain:
     """Malha fechada: acha o ganho estático que leva a sonoridade integrada ao alvo, medindo o resultado.
+
+    `initial_gain_db` é o ganho da primeira medição (0 dB por padrão). `measure_gain` passa a estimativa feita no PCM, que
+    costuma já cair dentro de `CONVERGED_LU` e encerrar a malha do AAC na primeira passada.
 
     `measure(gain_db)` devolve `(sonoridade integrada em LUFS, pico real em dBFS)` do áudio codificado com esse ganho.
     `peak_ceiling_dbfs` é o teto de pico real do AAC que o resultado respeita: o do limiter do plano com limiter e
     `NO_LIMITER_PEAK_CEILING_DBFS` sem ele (`None` só desliga a conferência, o que os testes da regra usam). O pico acompanha
     o ganho 1:1 sem limiter (`peak_follows_gain=True`, o padrão: o pico limita o ganho antes de passar do teto) e fica preso
     pelo limiter com ele (`False`: o pico só limita o ganho quando já passou do teto). Faz no máximo
-    `1 + MAX_CORRECTIONS` medições e devolve a melhor delas: entre as de pico válido, a mais perto do alvo (empate em 0,1 LU
+    `1 + MAX_CORRECTIONS` medições, nunca duas vezes o mesmo ganho, e devolve a melhor delas: entre as de pico válido, a mais perto do alvo (empate em 0,1 LU
     fica com o menor ganho, que limita menos); se nenhuma tem pico válido, a de menor pico.
     """
 
     samples: list[Measurement] = []
-    gain = 0.0
+    gain = validated_audio_gain_db(initial_gain_db)
     for index in range(1 + MAX_CORRECTIONS):
         integrated, peak = measure(gain)
         samples.append(Measurement(gain, integrated, peak))
@@ -204,7 +219,9 @@ def solve_gain(
         if index == MAX_CORRECTIONS:
             break
         next_gain = _next_gain(samples, target_lufs, peak_ceiling_dbfs, peak_follows_gain)
-        if next_gain is None:
+        # A medição é determinística (mesmo mix, mesmo grafo, mesmo encoder): um ganho já medido daria o mesmo par e não
+        # traria informação nova, só gastaria uma passada (a malha sem limiter oscilava entre dois ganhos).
+        if next_gain is None or any(sample.gain_db == next_gain for sample in samples):
             break
         gain = next_gain
 
@@ -254,17 +271,22 @@ def _run_ffmpeg(arguments: list[str], duration_seconds: float) -> str:
     return result.stderr
 
 
-def _measurement_arguments(
+MIX_PCM_CODEC = "pcm_f32le"
+"""Formato do mix gravado uma vez por medição: o `amix` entrega float de 32 bits, então o PCM volta idêntico ao grafo."""
+
+
+def _mix_arguments(
     graph: FfmpegGraph,
     source_records: Any,
     staging: Path,
     filter_script: Path,
     duration_seconds: float,
 ) -> list[str]:
-    """Comando da passada 1: as entradas e o filtro da montagem de áudio, codificados em AAC como na full.
+    """Comando que grava o mix do plano, antes do ganho e do limiter, em PCM float (`MIX_PCM_CODEC`) num WAV temporário.
 
     As entradas (`-ss`/`-t` das janelas de decode, `-i`) vêm de `_build_ffmpeg_arguments`, a mesma função da full e da
-    preview, cortadas antes do filtro como `live.live_arguments` faz; a saída é só o áudio AAC 192k a 48 kHz.
+    preview, cortadas antes do filtro como `live.live_arguments` faz. `-rf64 auto` deixa o WAV passar de 4 GiB (cerca de
+    3 h de estéreo float a 48 kHz) sem truncar.
     """
 
     full_command = _build_ffmpeg_arguments(
@@ -288,46 +310,163 @@ def _measurement_arguments(
         "-map_metadata",
         "-1",
         "-c:a",
-        "aac",
-        "-b:a",
-        FULL_AUDIO_BITRATE,
-        "-ar",
-        str(MIXED_AUDIO_RATE_HZ),
+        MIX_PCM_CODEC,
         "-t",
         _number(duration_seconds),
         "-f",
-        "mp4",
+        "wav",
+        "-rf64",
+        "auto",
         "-y",
         str(staging),
     ]
 
 
-def measure_encoded_audio(
+def _processing_arguments(
+    mix: Path, validation: Mapping[str, Any], gain_db: float, *, measured: bool, true_peak: bool = True
+) -> list[str]:
+    """Entrada (o mix gravado) e o grafo do ganho e do limiter do plano, até o `-map` da saída, inclusive.
+
+    `measured=True` acrescenta `ebur128` na saída do limiter (com `peak=true`, salvo `true_peak=False`) e sobe o `loglevel`
+    para `info`, onde sai o relatório (`measure_mix`); `False` deixa a saída do limiter pronta para o encoder
+    (`measure_encoded_audio`). O grafo tem só
+    números formatados por `_number`, então vai pela linha de comando, sem script. Toda passada da medição leva `-vn`, como
+    a gravação do mix: é a marca que separa a medição do render (`tests/test_gpu_accel.py`, contagem da revisão).
+    """
+
+    graph, label = audio_processing_graph(validation["audio_processing"], gain_db)
+    if measured:
+        peak = "peak=true:" if true_peak else ""
+        graph = f"{graph};[{label}]ebur128={peak}framelog=quiet[ameasured]"
+        label = "ameasured"
+    return [
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "info" if measured else "error",
+        "-i",
+        str(mix),
+        "-filter_complex",
+        graph,
+        "-map",
+        f"[{label}]",
+        "-vn",
+    ]
+
+
+def render_mix(
     document: Mapping[str, Any],
     validation: Mapping[str, Any],
     layout: PreviewLayout | FullLayout,
-    gain_db: float,
     runner: Runner | None = None,
-) -> tuple[float, float] | None:
-    """Mede `(LUFS integrada, pico real dBFS)` do áudio da timeline com `gain_db`, ou `None` sem áudio audível.
+) -> Path | None:
+    """Grava o mix da timeline (`build_review_audio_graph(processed=False)`) num WAV de `.tmp`; `None` sem áudio audível.
 
-    Duas passadas em `.tmp` do trabalho, ambas sem shell e com argumentos estruturados: (1) o grafo de áudio do plano
-    (`build_review_audio_graph` desde 0, o mesmo mix e a mesma cadeia da full) vira AAC 192k; (2) esse AAC passa por
-    `aresample=192000,ebur128=peak=true`, que dá a sonoridade integrada e o pico real entre amostras. Os dois arquivos
-    temporários saem em qualquer desfecho. `runner` troca só quem executa o FFmpeg (padrão `_run_ffmpeg`).
+    É a única passada que decodifica as fontes e roda o mix (janelas, `aeval` dos pontos e do ducking, `amix`): as
+    medições da malha leem este arquivo. Quem chama apaga o arquivo devolvido (`_cleanup_staging`); em falha ele sai aqui.
+    ponytail: o WAV ocupa cerca de 23 MB por minuto de estéreo em `.tmp` durante a medição e fica órfão se o processo
+    morrer no meio; limpar órfãos `.loudness-mix-*` se isso aparecer no uso.
     """
 
-    run = runner or _run_ffmpeg
-    graph = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain_db)
+    # Executa o mix em blocos (`batched_audio_inputs`): mesmo PCM, só com menos quadros no leque de ramos.
+    graph = batched_audio_inputs(build_review_audio_graph(document, validation, 0.0, processed=False))
     if graph.audio_label is None:
         return None
+    run = runner or _run_ffmpeg
     duration = float(validation["timeline"]["duration_seconds"])
     staging: Path | None = None
     filter_script: Path | None = None
     try:
-        staging = _create_staging_file(layout, "loudness")
+        staging = _create_staging_file(layout, "loudness-mix", ".wav")
         filter_script = _create_filter_script(layout, graph, "loudness")
-        run(_measurement_arguments(graph, validation["sources"], staging, filter_script, duration), duration)
+        run(_mix_arguments(graph, validation["sources"], staging, filter_script, duration), duration)
+    except BaseException:
+        _cleanup_staging(staging)
+        raise
+    finally:
+        _cleanup_filter_script(filter_script)
+    return staging
+
+
+PEAK_NOT_MEASURED = -math.inf
+"""Pico da estimativa medida sem `peak=true` (`measure_mix(true_peak=False)`): só serve à malha com o teto desligado."""
+
+
+def _parse_report(report: str, *, true_peak: bool = True) -> tuple[float, float]:
+    """`(LUFS integrada, pico real dBFS)` do relatório do `ebur128`; relatório ilegível vira erro seguro.
+
+    Com `true_peak=False` o pico não foi medido e vale `PEAK_NOT_MEASURED`.
+    """
+
+    try:
+        metrics = _parse_ebur128_report(report, true_peak=true_peak)
+    except CliError as error:
+        raise _error("RENDER_FAILED", SOURCE_NOT_MEASURABLE_MESSAGE, EXIT_CODES["OPERATION"]) from error
+    return metrics["integrated_lufs"], metrics.get("true_peak_dbfs", PEAK_NOT_MEASURED)
+
+
+def measure_mix(
+    validation: Mapping[str, Any],
+    mix: Path,
+    gain_db: float,
+    runner: Runner | None = None,
+    *,
+    true_peak: bool = True,
+) -> tuple[float, float]:
+    """Estimativa barata: `(LUFS, pico real)` do mix gravado com ganho e limiter, medido no PCM, sem codificar AAC.
+
+    Uma passada, sem arquivo de saída. Serve para a malha chegar perto do alvo antes de gastar AAC (o encoder é a parte
+    cara: cerca de 2 a 3 s por minuto de áudio com o limiter); o valor nunca vira resultado, que é sempre medido no AAC
+    (`measure_encoded_audio`), porque o encoder acrescenta pico e muda um pouco a sonoridade. `true_peak=False` dispensa
+    o pico real (cerca de metade do custo da passada) e devolve `PEAK_NOT_MEASURED` no lugar dele.
+    """
+
+    run = runner or _run_ffmpeg
+    duration = float(validation["timeline"]["duration_seconds"])
+    arguments = _processing_arguments(mix, validation, gain_db, measured=True, true_peak=true_peak)
+    return _parse_report(run([*arguments, "-f", "null", os.devnull], duration), true_peak=true_peak)
+
+
+def measure_encoded_audio(
+    validation: Mapping[str, Any],
+    layout: PreviewLayout | FullLayout,
+    mix: Path,
+    gain_db: float,
+    runner: Runner | None = None,
+) -> tuple[float, float]:
+    """Mede `(LUFS integrada, pico real dBFS)` do áudio da timeline com `gain_db`, codificado em AAC como na full.
+
+    Duas passadas em `.tmp` do trabalho, ambas sem shell e com argumentos estruturados: (1) o mix gravado (`render_mix`)
+    passa pelo ganho e pelo limiter do plano (`audio_processing_graph`, a mesma cadeia da full) e vira AAC 192k; (2) esse
+    AAC passa por `aresample=192000,ebur128=peak=true`, que dá a sonoridade integrada e o pico real entre amostras. O AAC
+    temporário sai em qualquer desfecho. `runner` troca só quem executa o FFmpeg (padrão `_run_ffmpeg`).
+    """
+
+    run = runner or _run_ffmpeg
+    duration = float(validation["timeline"]["duration_seconds"])
+    staging: Path | None = None
+    try:
+        staging = _create_staging_file(layout, "loudness")
+        run(
+            [
+                *_processing_arguments(mix, validation, gain_db, measured=False),
+                "-map_metadata",
+                "-1",
+                "-c:a",
+                "aac",
+                "-b:a",
+                FULL_AUDIO_BITRATE,
+                "-ar",
+                str(MIXED_AUDIO_RATE_HZ),
+                "-t",
+                _number(duration),
+                "-f",
+                "mp4",
+                "-y",
+                str(staging),
+            ],
+            duration,
+        )
         report = run(
             [
                 "-hide_banner",
@@ -348,12 +487,7 @@ def measure_encoded_audio(
         )
     finally:
         _cleanup_staging(staging)
-        _cleanup_filter_script(filter_script)
-    try:
-        metrics = _parse_ebur128_report(report)
-    except CliError as error:
-        raise _error("RENDER_FAILED", SOURCE_NOT_MEASURABLE_MESSAGE, EXIT_CODES["OPERATION"]) from error
-    return metrics["integrated_lufs"], metrics["true_peak_dbfs"]
+    return _parse_report(report)
 
 
 def measure_gain(
@@ -361,12 +495,36 @@ def measure_gain(
     validation: Mapping[str, Any],
     layout: PreviewLayout | FullLayout,
     runner: Runner | None = None,
+    *,
+    resume: Mapping[float, tuple[float, float]] | None = None,
+    on_measure: Callable[[list[Measurement]], None] | None = None,
+    on_estimate: Callable[[float], None] | None = None,
 ) -> LoudnessGain | None:
     """Mede o ganho estático do plano (sem cache), ou devolve `None` quando não há o que normalizar.
 
     `None` sem `normalize_loudness` (o grafo e o envelope ficam os da 2.6.0) e com a timeline sem áudio audível. A malha
     persegue o alvo sob o teto de pico real do AAC: o `ceiling_dbfs` do limiter, quando ligado, ou
     `NO_LIMITER_PEAK_CEILING_DBFS`.
+
+    Etapas, para gastar AAC só onde ele decide o resultado:
+    1. `render_mix` grava o mix uma vez (a única leitura das fontes);
+    2. `solve_gain` sobre `measure_mix` (PCM, sem AAC) acha a estimativa, com a mesma regra. Sem limiter ela usa o mesmo
+       teto (o pico acompanha o ganho e decide o resultado). Com limiter ela parte do ganho que leva o mix antes do
+       limiter ao alvo (uma passada sem limiter, a mais barata) e mede sem pico real nem teto: o `alimiter` segura o pico
+       do PCM em `teto - LIMITER_MARGIN_DB`, então ele nunca limitava a estimativa, e quem confere o pico do AAC é a
+       etapa 3;
+    3. `solve_gain` sobre `measure_encoded_audio` (AAC, o resultado) parte da estimativa; o ganho devolvido e
+       `measurements` são só os das passadas do AAC.
+
+    Retomada (erro B, phase 19): `resume` traz as passadas do AAC de uma medição interrompida da mesma chave (`gain_db` ->
+    `(LUFS, pico)`, de `decode_partial`, na ordem em que foram medidas). A malha é determinística: a primeira passada
+    guardada é o ponto de partida (dispensa a estimativa), e o resto do caminho responde com o que já foi medido onde o
+    ganho coincide, sem rodar o FFmpeg; o mix só é gravado se faltar alguma passada. `on_measure` recebe a lista de
+    passadas do AAC (as retomadas e as novas, em ordem) a cada passada nova, para o chamador guardá-las.
+
+    Ganho provisório (UI-04, 2.23.0): `on_estimate` recebe o ganho de partida da malha do AAC (a estimativa no PCM, ou a
+    primeira passada guardada na retomada) assim que ele existe, antes de qualquer passada do AAC. A revisão toca com ele
+    enquanto o AAC confirma; ele nunca é o resultado, que continua sendo o ganho medido no AAC devolvido aqui.
     """
 
     processing = validation["audio_processing"]
@@ -374,23 +532,68 @@ def measure_gain(
         return None
     limiter = processing.get("limiter", {})
     limiter_on = isinstance(limiter, Mapping) and bool(limiter.get("enabled", False))
+    target_lufs = float(processing.get("target_lufs", -16))
+    peak_ceiling = float(limiter.get("ceiling_dbfs", -1)) if limiter_on else NO_LIMITER_PEAK_CEILING_DBFS
 
+    mix: Path | None = None
     audible = True
+    done: list[Measurement] = []
+
+    def recorded() -> Path | None:
+        """O mix gravado, feito na primeira passada que precisa dele; `None` quando a timeline não tem áudio audível."""
+        nonlocal mix, audible
+        if mix is None and audible:
+            mix = render_mix(document, validation, layout, runner)
+            audible = mix is not None
+        return mix
+
+    def estimate(gain_db: float) -> tuple[float, float]:
+        """Passada barata no PCM (`measure_mix`); silêncio sem áudio audível, o que encerra a malha."""
+        source = recorded()
+        return (SILENT_LUFS, SILENT_LUFS) if source is None else measure_mix(validation, source, gain_db, runner)
 
     def measure(gain_db: float) -> tuple[float, float]:
-        nonlocal audible
-        result = measure_encoded_audio(document, validation, layout, gain_db, runner)
-        if result is None:
-            audible = False
+        """Passada do AAC, ou a guardada de uma medição interrompida com o mesmo ganho."""
+        known = (resume or {}).get(gain_db)
+        if known is not None:
+            done.append(Measurement(gain_db, known[0], known[1]))
+            return known
+        source = recorded()
+        if source is None:
             return SILENT_LUFS, SILENT_LUFS
+        result = measure_encoded_audio(validation, layout, source, gain_db, runner)
+        done.append(Measurement(gain_db, result[0], result[1]))
+        if on_measure is not None:
+            on_measure(list(done))
         return result
 
-    solved = solve_gain(
-        measure,
-        target_lufs=float(processing.get("target_lufs", -16)),
-        peak_ceiling_dbfs=float(limiter.get("ceiling_dbfs", -1)) if limiter_on else NO_LIMITER_PEAK_CEILING_DBFS,
-        peak_follows_gain=not limiter_on,
-    )
+    rule = {"target_lufs": target_lufs, "peak_ceiling_dbfs": peak_ceiling, "peak_follows_gain": not limiter_on}
+
+    def estimated_start() -> float:
+        """Ganho inicial da malha do AAC: a estimativa no PCM (etapa 2)."""
+        if not limiter_on:
+            return solve_gain(estimate, **rule).gain_db
+        source = recorded()
+        if source is None:
+            return 0.0
+        unlimited = {**validation, "audio_processing": {**processing, "limiter": {"enabled": False}}}
+        mix_lufs, _ = measure_mix(unlimited, source, 0.0, runner, true_peak=False)
+        first = 0.0 if mix_lufs <= SILENT_LUFS else target_lufs - mix_lufs
+        first = round(min(AUDIO_GAIN_MAX_DB, max(AUDIO_GAIN_MIN_DB, first)), GAIN_DECIMALS)
+
+        def limited(gain_db: float) -> tuple[float, float]:
+            """Estimativa com limiter, sem pico real (o teto está desligado nesta malha)."""
+            return measure_mix(validation, source, gain_db, runner, true_peak=False)
+
+        return solve_gain(limited, initial_gain_db=first, **{**rule, "peak_ceiling_dbfs": None}).gain_db
+
+    try:
+        start = next(iter(resume)) if resume else estimated_start()
+        if audible and on_estimate is not None:
+            on_estimate(validated_audio_gain_db(start))
+        solved = solve_gain(measure, initial_gain_db=start, **rule) if audible else None
+    finally:
+        _cleanup_staging(mix)
     return solved if audible else None
 
 
@@ -420,6 +623,59 @@ def encode_gain(gain: LoudnessGain) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
+
+
+def encode_partial(samples: Sequence[Measurement]) -> bytes:
+    """Conteúdo do `.gain` de uma medição em curso: as passadas já medidas, sem ganho final.
+
+    Tem o mesmo nome e a mesma chave do `.gain` final, mas outros campos (`partial`, `samples`), então `decode_gain` o
+    recusa como ganho e nada o serve como final: até a malha terminar a revisão só toca com a estimativa em memória
+    (UI-04), e o áudio persistido, a full e a preview esperam o ganho final. Cabe em
+    `GAIN_FILE_MAX_BYTES` (no máximo `1 + MAX_CORRECTIONS` passadas).
+    """
+
+    return json.dumps(
+        {
+            "version": GAIN_FILE_VERSION,
+            "partial": True,
+            "samples": [
+                {"gain_db": item.gain_db, "integrated_lufs": item.integrated_lufs, "true_peak_dbfs": item.true_peak_dbfs}
+                for item in samples
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def decode_partial(data: bytes) -> dict[float, tuple[float, float]] | None:
+    """Lê o `.gain` parcial (`encode_partial`) como `{ganho: (LUFS, pico)}`, ou `None` se não é um parcial válido.
+
+    Mesma porta de `decode_gain` (tamanho, tipo e faixa exatos; nunca levanta): o valor vem do disco e só vira atalho de
+    medição quando todas as passadas são válidas.
+    """
+
+    if len(data) > GAIN_FILE_MAX_BYTES:
+        return None
+    try:
+        record = json.loads(data.decode("utf-8"))
+        if (not isinstance(record, dict) or set(record) != {"version", "partial", "samples"}
+                or record["version"] != GAIN_FILE_VERSION or record["partial"] is not True):
+            return None
+        raw = record["samples"]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 1 + MAX_CORRECTIONS:
+            return None
+        samples: dict[float, tuple[float, float]] = {}
+        for item in raw:
+            if not isinstance(item, dict) or set(item) != {"gain_db", "integrated_lufs", "true_peak_dbfs"}:
+                return None
+            samples[validated_audio_gain_db(item["gain_db"])] = (
+                _finite_between(item["integrated_lufs"], -200.0, 20.0),
+                _finite_between(item["true_peak_dbfs"], -200.0, 20.0),
+            )
+        return samples
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        return None
 
 
 def _finite_between(value: object, low: float, high: float) -> float:

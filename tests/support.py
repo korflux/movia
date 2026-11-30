@@ -9,10 +9,98 @@ módulo de teste. A prova do comportamento está em `tests/test_support.py`.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
 import warnings
+
+
+# --- Grafo anterior ao timestamp refeito no posicionamento do áudio (2.16.1) --------------------------
+
+_POSITION_RETIMING = re.compile(r"(adelay=[0-9.]+\|[0-9.]+),asetpts=round\(N/SR/TB\)")
+
+
+def without_position_retiming(filter_complex: str) -> str:
+    """Texto do grafo como era até a 2.16.0: tira o `asetpts` que `_position_audio_group` põe logo depois do `adelay`.
+
+    A 2.16.1 refaz o timestamp de todo grupo de áudio posicionado (correção do áudio inicial descartado), o que muda o
+    texto de qualquer grafo com áudio depois de t=0. Os goldens que provam "sem o recurso X o grafo é o da versão Y"
+    continuam valendo para todo o resto do grafo: eles comparam este texto, e
+    `tests/test_audio_tracks_render.py` prova que as amostras do grafo novo e as deste texto são as mesmas.
+    """
+
+    return _POSITION_RETIMING.sub(lambda match: match.group(1), filter_complex)
+
+
+# --- Grafo anterior à camada com posição exata de 1 pixel (2.17.0) ---------------------------------------
+
+_LAYER_PAD = re.compile(
+    r"(?P<crop>,crop=w=\d+:h=\d+:x=\(iw-ow\)/2:y=\(ih-oh\)/2)?"
+    r",format=rgba,pad=w=max\(iw\\,(?P<width>\d+)\)\+(?P<dx>[01]):h=max\(ih\\,(?P<height>\d+)\)\+(?P<dy>[01]):"
+    r"x=[^:]+:y=[^:]+:color=black@0\[(?P<label>media\d+)\];\[(?P<base>[^\]]+)\]\[(?P=label)\]overlay="
+    r"x=(?P<x>\d+):y=(?P<y>\d+):"
+)
+
+
+def _legacy_layer(match: re.Match[str]) -> str:
+    """Ramo da camada como até a 2.16: sem a borda transparente e com o x e o y do overlay da época."""
+
+    left, top = int(match["x"]) + int(match["dx"]), int(match["y"]) + int(match["dy"])
+    crop = match["crop"] or ""
+    if crop:
+        x, y = str(left), str(top)
+    else:
+        x, y = f"{left}+({match['width']}-w)/2", f"{top}+({match['height']}-h)/2"
+    return f"{crop}[{match['label']}];[{match['base']}][{match['label']}]overlay=x={x}:y={y}:"
+
+
+def without_layer_pad(filter_complex: str) -> str:
+    """Texto do grafo como era até a 2.16: tira a borda transparente que `_media_layer_filter` põe na camada.
+
+    A 2.17.0 põe a camada de imagem ou vídeo no pixel exato (borda transparente de `dx`/`dy` e overlay em posição par),
+    o que muda o texto de todo plano com camada em `contain` ou em posição ímpar. Os goldens de versões anteriores comparam
+    este texto; `tests/test_layer_position.py` prova a posição nova e `tests/test_preview_render.py` que os quadros fora da
+    camada não mudam.
+    """
+
+    return _LAYER_PAD.sub(_legacy_layer, filter_complex)
+
+
+# --- Grafo anterior ao posicionamento por `floor` da camada já aberta em T (2.24.0) --------------------------------
+
+# Só o ramo da camada de mídia, que segue com `,format=rgba`; a camada de texto já usava `floor` e termina no rótulo.
+_LAYER_FLOOR_PLACEMENT = re.compile(r"(setpts=PTS-STARTPTS\+)floor\(([^()]*/TB\)),")
+
+
+def with_rounded_layer_placement(filter_complex: str) -> str:
+    """Texto do grafo como era até a 2.23: a camada de vídeo já aberta em T posicionada com `round`, não com `floor`.
+
+    A 2.24.0 arredonda para baixo o primeiro quadro dessa camada no render ao vivo (o `round` a deixava meio tique
+    depois do quadro da montagem e o `overlay` não a aplicava no primeiro quadro). Só o stream e o quadro aberto no meio
+    de uma camada mudam de texto; os grafos das janelas da revisão já usavam `floor` em outros pontos e não passam por
+    aqui. Os goldens do stream de versões anteriores comparam este texto;
+    `tests/test_timeline_frames.py::TimelineFrameWindowTests` prova a camada no primeiro quadro.
+    """
+
+    return _LAYER_FLOOR_PLACEMENT.sub(lambda match: f"{match.group(1)}round({match.group(2)},", filter_complex)
+
+
+WORKFLOW_TEXT_WRAP = ("Para\nty", "Par\naty")
+"""Quebra do texto "Paraty" do fixture `workflow` numa caixa de 320 px: pela largura real dos glifos (2.17.0) e pela
+largura média de 0,6 em de antes. Em 320 px a palavra não cabe numa linha com nenhuma das regras."""
+
+
+def with_average_width_wrap(filter_complex: str) -> str:
+    """Texto do grafo do fixture `workflow` com a quebra de "Paraty" de antes da 2.17.0 (largura média).
+
+    Os goldens de versões anteriores que congelam o grafo do `workflow` em 320 px comparam este texto: a quebra é a
+    única diferença (provado em `tests/test_preview_render.py`, golden de 320), e a regra nova está em
+    `tests/test_text_style.py`.
+    """
+
+    current, legacy = WORKFLOW_TEXT_WRAP
+    return filter_complex.replace(current, legacy)
 
 
 # --- Limpeza de pastas descartáveis ---------------------------------------------------------------

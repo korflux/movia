@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sessão inválida</title>
-<!-- Tela "Sessão inválida" (F2): sem script, sem estático externo e sem dado do trabalho. O servidor a serve
-     com 401 e libera só este bloco de estilo na CSP, pelo hash do texto (ver `server._invalid_page`). -->
+<!-- Tela "Sessão inválida" (F2, T17): sem script, sem estático externo e sem dado do trabalho. O servidor a serve
+     com 401 e libera só este bloco de estilo na CSP, pelo hash do texto (ver `server._invalid_page`). O símbolo vem
+     desenhado aqui mesmo (sem `<use>`, que exigiria `href`), e a fonte é a do sistema: a tela não carrega estático. -->
 <style>
   :root { color-scheme: dark; }
   html, body { height: 100%; margin: 0; }
@@ -13,19 +14,30 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: #121214;
-    color: #e6e6ea;
-    font: 13px/1.5 system-ui, "Segoe UI", sans-serif;
+    background: #0c0d10;
+    color: #eef0f2;
+    font: 13px/1.5 "Space Grotesk", "Segoe UI", system-ui, sans-serif;
   }
   main { box-sizing: border-box; max-width: 420px; padding: 24px; }
-  h1 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
-  p { margin: 0; color: #9a9aa6; }
+  svg { display: block; width: 30px; height: 34px; margin: 0 0 20px; }
+  h1 { margin: 0 0 12px; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+  p { margin: 0; color: #8f96a1; }
+  .cmd { margin-top: 12px; }
+  code {
+    display: inline-block; padding: 5px 9px; border: 1px solid #2a2e36; border-radius: 6px; background: #14161a;
+    color: #19c9b6; font: 500 12px/1.4 "JetBrains Mono", ui-monospace, Consolas, monospace;
+  }
 </style>
 </head>
 <body>
 <main>
+  <svg viewBox="0 0 88 100" aria-hidden="true" focusable="false">
+    <path fill="#eef0f2" d="M0 0L46 26.14V73.86L0 100Z"/>
+    <path fill="#ff6a3d" d="M56 31.82L88 50L56 68.18Z"/>
+  </svg>
   <h1>Sessão inválida</h1>
-  <p>Abra a interface de novo pela CLI: editor ui start.</p>
+  <p>Abra a interface de novo pela CLI:</p>
+  <p class="cmd"><code>editor ui start</code></p>
 </main>
 </body>
 </html>

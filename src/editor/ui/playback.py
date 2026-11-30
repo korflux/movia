@@ -84,6 +84,15 @@ class SlotsBusy(CliError):
     version: int = 0
 
 
+def review_audio_kind(token: str) -> str:
+    """Tipo de vaga do áudio da revisão de um vínculo: um por vínculo (`replace` troca o encoder do pedido anterior).
+
+    Ponto único do nome, usado por quem abre, cancela e confere o encoder do áudio; `ProcessSlots.start` o valida pelo mesmo padrão.
+    """
+
+    return "review-audio-" + token
+
+
 def slots_busy(version: int) -> SlotsBusy:
     """Recusa por falta de vaga, com a mesma resposta pública de `playback_failed` e a versão da espera."""
 
@@ -244,6 +253,12 @@ class ProcessSlots:
 
         with self._lock:
             return process in self._abandoned
+
+    def holds(self, kind: str, process: subprocess.Popen[bytes]) -> bool:
+        """`process` ainda é o registrado para o tipo (falso quando um pedido mais novo o substituiu ou ele foi liberado)."""
+
+        with self._lock:
+            return self._by_kind.get(kind) is process
 
     def start(self, kind: str, arguments: Sequence[str], *, stderr_pipe: bool = False,
               replace: bool = False, secondary: bool = False) -> subprocess.Popen[bytes]:

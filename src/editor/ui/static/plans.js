@@ -31,11 +31,19 @@ const dom = {
 
 let signature = "";
 
-/** Texto da opção: o nome (ou "Raiz") e, se o plano não está pronto, o estado por extenso. */
+/** Situação da aprovação de cada plano no seletor (S5), por extenso; "verificando" enquanto as fontes são conferidas. */
+const APPROVAL_LABELS = Object.freeze({ current: "aprovado", stale: "aprovação desatualizada", none: "rascunho",
+  checking: "verificando" });
+
+/**
+ * Texto da opção: o nome (ou "Raiz") e, se o plano não está pronto, o estado por extenso; pronto, a proporção e a situação
+ * da aprovação (S5, quando o servidor as informa): "shorts · 9:16 · aprovado".
+ */
 function optionText(entry) {
   const label = STATE_LABELS[entry.state];
   const name = entry.name ?? ROOT_LABEL;
-  return label ? `${name}, ${label}` : name;
+  if (label) return `${name}, ${label}`;
+  return [name, entry.aspect_ratio, APPROVAL_LABELS[entry.approval]].filter(Boolean).join(" · ");
 }
 
 /** O plano exibido não pode ser revisado nem aprovado agora (inválido, desatualizado ou sem arquivo). */
@@ -47,7 +55,7 @@ function shownIsBroken() {
 /** Refaz as opções só quando a lista ou um estado mudou (a consulta a cada segundo não pode roubar o foco do seletor). */
 function render() {
   dom.picker.hidden = state.plans.length <= 1;
-  const next = JSON.stringify(state.plans.map((entry) => [entry.name, entry.state]));
+  const next = JSON.stringify(state.plans.map((entry) => [entry.name, entry.state, entry.aspect_ratio, entry.approval]));
   if (next !== signature) {
     signature = next;
     dom.select.replaceChildren(...state.plans.map((entry) => {

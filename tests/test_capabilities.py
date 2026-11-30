@@ -52,6 +52,11 @@ DOCUMENTATION_PATHS = (
     PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "installation.md",
     PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "youtube-editing.md",
     PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "source-preparation.md",
+    # Referências por tópico que saíram do SKILL.md na 2.18.0.
+    PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "plano-recursos.md",
+    PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "analise-fala.md",
+    PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "revisao.md",
+    PROJECT_ROOT / "skills" / "vibe-editor" / "references" / "entrega.md",
     PROJECT_ROOT / "docs" / "estrutura.md",
     PROJECT_ROOT / "docs" / "ferramentas.md",
 )
@@ -100,7 +105,7 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(payload["ok"], True)
         self.assertEqual(payload["schema_version"], 1)
         self.assertEqual(payload["command"], "capabilities")
-        self.assertEqual(data["cli_version"], "2.8.0")
+        self.assertEqual(data["cli_version"], "2.24.0")
         for key in (
             "system",
             "dependencies",
@@ -332,6 +337,102 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(data["plan"]["motion"]["zoom_max"], plan_schema.MOTION_ZOOM_MAX)
         self.assertEqual(data["render"]["text_size"]["size_px_reference"], "full_width")
 
+    def test_a24_plan_exposes_the_text_box_from_the_constants_and_no_longer_lists_background_as_missing(self) -> None:
+        """A24: a caixa de fundo (campos, faixas, padrões, escala e ordem de desenho) é lida das constantes da validação."""
+
+        with workspace_tempdir() as root:
+            data = collect_capabilities(root)
+        style = data["plan"]["layers"]["text_style"]
+        box = style["box"]
+
+        self.assertNotIn("background_box", style)
+        self.assertEqual(box["fields"], sorted(plan_schema.BOX_FIELDS))
+        self.assertEqual(box["fields"], ["color", "mode", "opacity", "padding_px"])
+        self.assertEqual((box["modes"], box["mode_default"]), (["block", "line"], "block"))
+        self.assertEqual(box["required"], [])  # `box: {}` vale
+        self.assertEqual(box["applies_to"], ["layers[].box", "captions.style.box"])
+        self.assertEqual(
+            (box["color_default"], box["opacity_min"], box["opacity_max"], box["opacity_default"]),
+            (plan_schema.DEFAULT_BOX_COLOR, plan_schema.BOX_OPACITY_MIN, plan_schema.BOX_OPACITY_MAX, plan_schema.DEFAULT_BOX_OPACITY),
+        )
+        self.assertEqual(
+            (box["padding_px_min"], box["padding_px_max"], box["padding_px_default"]),
+            (plan_schema.BOX_PADDING_MIN, plan_schema.BOX_PADDING_MAX, plan_schema.DEFAULT_BOX_PADDING_PX),
+        )
+        self.assertEqual(("#000000", 0.0, 1.0, 1.0), (box["color_default"], box["opacity_min"], box["opacity_max"], box["opacity_default"]))
+        self.assertEqual((0, 100, 10), (box["padding_px_min"], box["padding_px_max"], box["padding_px_default"]))
+        self.assertEqual(box["padding_px_reference"], "full_width")
+        self.assertEqual(box["preview_scaling"], "proportional_to_width")
+        self.assertEqual(box["draw_order"], ["box", "shadow", "text"])
+        self.assertEqual(box["granularity"], "block")
+        self.assertIs(box["wrap_discounts_padding"], True)
+        self.assertIn("box", plan_schema.TEXT_LAYER_FIELDS)
+        self.assertIn("box", plan_schema.CAPTION_STYLE_FIELDS)
+        self.assertNotIn("box", plan_schema.IMAGE_LAYER_FIELDS | plan_schema.VIDEO_LAYER_FIELDS)
+        captions = data["plan"]["captions"]
+        self.assertIn("box", captions["style_fields"])
+        self.assertEqual(captions["style_fields"], sorted(plan_schema.CAPTION_STYLE_FIELDS))
+        joined = " ".join(captions["limitations"])
+        self.assertNotIn("fundo", joined)
+        self.assertNotIn("SRT", joined)
+        self.assertNotIn("VTT", joined)
+
+    def test_a16_plan_exposes_luts_look_full_range_and_the_hdr_warning_from_the_constants(self) -> None:
+        """A16: `plan.color` anuncia `input_lut`, `look` com faixa e padrão, os limites do `.cube`, a faixa cheia e o aviso HDR."""
+
+        with workspace_tempdir() as root:
+            data = collect_capabilities(root)
+        color = data["plan"]["color"]
+        self.assertEqual(data["cli_version"], "2.24.0")
+        self.assertEqual(color["input_lut"]["field"], "sources[].input_lut")
+        self.assertEqual(color["look"]["field"], "segments[].video.look")
+        self.assertEqual(color["look"]["fields"], sorted(plan_schema.LOOK_FIELDS))
+        self.assertEqual(color["look"]["defaults"], {"intensity": plan_schema.LOOK_DEFAULTS["intensity"]})
+        self.assertEqual(color["look"]["ranges"], {"intensity": list(plan_schema.LOOK_RANGES["intensity"])})
+        self.assertEqual(
+            (color["cube"]["extension"], color["cube"]["max_bytes"], color["cube"]["lut_3d_size"]),
+            (plan_schema.CUBE_EXTENSION, plan_schema.CUBE_MAX_BYTES, list(plan_schema.CUBE_SIZE_RANGE)),
+        )
+        # Valores do contrato escritos à parte.
+        self.assertEqual((color["cube"]["extension"], color["cube"]["max_bytes"], color["cube"]["lut_3d_size"]), (".cube", 16 * 1024**2, [2, 65]))
+        self.assertEqual(color["look"]["defaults"], {"intensity": 1.0})
+        self.assertEqual(color["look"]["ranges"], {"intensity": [0.0, 1.0]})
+        self.assertIn("yuvj420p", color["full_range"]["hevc_pixel_formats"])
+        self.assertTrue(color["full_range"]["accepted"])
+        self.assertIn("HDR_NOT_TONEMAPPED", color["warnings"])
+        self.assertEqual(color["warnings_in"], ["plan validate", "render preview", "render full"])
+
+    def test_a24_render_captions_operation_describes_formats_barrier_and_destination(self) -> None:
+        """A24: `operations.render_captions` anuncia comando, formatos, barreira de aprovação, destino, erros e envelope."""
+
+        with workspace_tempdir() as root:
+            data = collect_capabilities(root)
+        export = data["operations"]["render_captions"]
+
+        self.assertEqual(export["command"], "render captions")
+        self.assertEqual(export["status"], data["operations"]["plan_validate"]["status"])
+        self.assertEqual(export["formats"], ["srt", "vtt"])
+        self.assertEqual(export["files"], {"srt": "captions.srt", "vtt": "captions.vtt"})
+        self.assertEqual(export["destination"], "plan_directory")
+        self.assertEqual(export["required"], ["format"])
+        self.assertEqual(export["optional"], ["workdir", "plan"])
+        self.assertEqual(export["approval_barrier"]["same_as"], "render_full")
+        self.assertEqual(export["approval_barrier"]["required"], "APPROVAL_REQUIRED")
+        self.assertEqual(export["approval_barrier"]["stale"], "APPROVAL_STALE")
+        self.assertEqual(export["no_captions_error"], "CAPTIONS_REQUIRED")
+        self.assertIn("OUTPUT_INVALID", export["errors"])
+        self.assertEqual(
+            export["envelope_fields"],
+            ["artifact_path", "relative_artifact_path", "format", "cue_count", "plan_sha256", "warnings"],
+        )
+        self.assertEqual(export["warnings"], {"CAPTIONS_UNPLACED": "itens sem ocorrência na timeline ficam fora do arquivo"})
+        self.assertEqual(export["publication"], "atomic_replace")
+        self.assertIs(export["touches_approval"], False)
+        self.assertIs(export["renders_media"], False)
+        self.assertEqual(export["encoding"], "utf-8-no-bom-lf")
+        self.assertEqual(export["time_rounding"], "milliseconds_half_up")
+        self.assertEqual(export["vtt_escapes"], ["&", "<", ">"])
+
     def test_plan_exposes_text_shadow_and_outline_from_the_constants(self) -> None:
         """Prova (A12) que as faixas, os campos e os padrões de `shadow` e `outline` são os das constantes da validação."""
 
@@ -345,7 +446,7 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(style["pixel_reference"], "full_width")
         self.assertEqual(style["preview_scaling"], "proportional_to_width")
         self.assertEqual(style["clipped_by"], "layer_box")
-        self.assertEqual(style["background_box"], "unsupported")
+        self.assertNotIn("background_box", style)  # a caixa de fundo existe desde a 2.13.0 (`style["box"]`)
 
         self.assertEqual(shadow["field"], "layers[].shadow")
         self.assertEqual(shadow["fields"], sorted(plan_schema.SHADOW_FIELDS))
@@ -456,7 +557,7 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(formats["codecs"]["video"], ["h264", "hevc"])
         self.assertEqual(formats["codecs"]["audio"], ["aac", "mp3", "pcm_s16le"])
         self.assertEqual(formats["hevc"]["profiles"], ["Main", "Main 10"])
-        self.assertEqual(formats["hevc"]["pixel_formats"], ["yuv420p", "yuv420p10le"])
+        self.assertEqual(formats["hevc"]["pixel_formats"], ["yuv420p", "yuv420p10le", "yuvj420p"])
         self.assertEqual(formats["output_pixel_format"], "yuv420p")
         self.assertEqual(formats["ignored_streams"], {"codec_types": ["data"], "dispositions": ["attached_pic"]})
         # Todo contêiner anunciado é aceito pela validação, com seu codec de áudio, e `.mkv` não é.
@@ -520,8 +621,11 @@ class CapabilitiesTests(unittest.TestCase):
             markers.append(f"cq {QUALITY_PRESETS[name].cq}")
         for marker in markers:
             self.assertIn(marker, combined)
-        # A skill e o guia de entrega ensinam a opção e citam o custo medido rotulado como orientação.
-        for path in (DOCUMENTATION_PATHS[0], DOCUMENTATION_PATHS[2]):
+        # A skill e o guia de entrega ensinam a opção e citam o custo medido rotulado como orientação. Desde a 2.18.0 a
+        # qualidade da full mora na referência de entrega da skill (`references/entrega.md`), que o núcleo manda ler.
+        entrega = next(path for path in DOCUMENTATION_PATHS if path.name == "entrega.md")
+        self.assertIn("references/entrega.md", contents[DOCUMENTATION_PATHS[0]])
+        for path in (entrega, DOCUMENTATION_PATHS[2]):
             for marker in ("--quality", "orientação", "SSIM", "ffprobe"):
                 self.assertIn(marker, contents[path], f"{path.name}: {marker}")
         # Frases anteriores à T9 que o contrato tornou falsas.
@@ -607,12 +711,67 @@ class CapabilitiesTests(unittest.TestCase):
         ):
             self.assertNotIn(stale, combined)
 
-    def test_version_is_2_8_0_in_the_package_metadata_and_in_the_cli(self) -> None:
-        """A13: a phase 16 (`cuts suggest`) é minor 2.8.0, igual no pacote, CLI e inventário."""
+    def test_a13_audio_tracks_are_listed_with_fields_roles_limits_and_gain_range_read_from_the_schema(self) -> None:
+        """A13 (phase 17): `plan.audio_tracks` lista campos, roles, tetos de trilhas e pontos e a faixa de ganho das constantes."""
+
+        with workspace_tempdir() as root:
+            data = collect_capabilities(root)
+        tracks = data["plan"]["audio_tracks"]
+
+        self.assertEqual(tracks["field"], "audio_tracks")
+        self.assertEqual(tracks["item_fields"], sorted(plan_schema.AUDIO_TRACK_FIELDS))
+        self.assertEqual(tracks["item_fields"], [
+            "end_s", "fade_in_s", "fade_out_s", "gain_db", "gain_points", "in_s", "loop", "role", "source_id", "start_s",
+        ])
+        self.assertEqual(tracks["required_fields"], ["end_s", "role", "source_id", "start_s"])
+        self.assertEqual(tracks["roles"], list(plan_schema.AUDIO_TRACK_ROLES))
+        self.assertEqual(tracks["roles"], ["voice", "music", "effect"])
+        self.assertEqual((tracks["max_tracks"], tracks["max_gain_points"]), (32, 64))
+        self.assertEqual((tracks["gain_db_min"], tracks["gain_db_max"]), (-60.0, 12.0))
+        self.assertEqual(tracks["gain_point_fields"], sorted(plan_schema.GAIN_POINT_FIELDS))
+        self.assertEqual(data["limits"]["max_audio_tracks"], plan_schema.MAX_AUDIO_TRACKS)
+        self.assertEqual(data["limits"]["max_audio_track_gain_points"], plan_schema.MAX_AUDIO_TRACK_GAIN_POINTS)
+
+    def test_a10_cuts_crossfade_is_described_with_default_false_and_the_equal_power_curve(self) -> None:
+        """A10 (phase 18): `plan.cuts.crossfade` descreve o campo booleano, o padrão `false`, a curva equal-power e o campo da allowlist."""
+
+        with workspace_tempdir() as root:
+            data = collect_capabilities(root)
+        cuts = data["plan"]["cuts"]
+        self.assertIn("crossfade", plan_schema.CUT_FIELDS)
+        crossfade = cuts["crossfade"]
+        self.assertEqual(crossfade["field"], "cuts[].crossfade")
+        self.assertEqual(crossfade["type"], "boolean")
+        self.assertIs(crossfade["default"], False)
+        self.assertEqual(crossfade["curve"], "equal_power")
+        self.assertEqual(crossfade["duration"], "cut_duration_s")
+        self.assertEqual(crossfade["applies_to"], sorted(plan_schema.CUT_TYPES))
+
+    def test_a13_ducking_is_described_with_ranges_defaults_voice_music_analysis_and_errors(self) -> None:
+        """A13 (phase 19): `plan.audio_processing.ducking` traz faixas, padrões, voz e música, análise exigida e erros, lidos das constantes."""
+
+        with workspace_tempdir() as root:
+            data = collect_capabilities(root)
+        ducking = data["plan"]["audio_processing"]["ducking"]
+        self.assertEqual(ducking["status"], "available")
+        self.assertEqual(ducking["field"], "audio_processing.ducking")
+        self.assertEqual(ducking["fields"], sorted(plan_schema.DUCKING_FIELDS))
+        self.assertEqual(ducking["ranges"], {name: list(bounds) for name, bounds in plan_schema.DUCKING_RANGES.items()})
+        self.assertEqual(ducking["defaults"], {"reduction_db": -12.0, "attack_s": 0.1, "release_s": 0.6})
+        self.assertEqual(ducking["reduced"], ["audio_tracks[].role=music"])
+        self.assertIn("audio_tracks[].role=voice", ducking["voice"])
+        self.assertEqual(ducking["speech"]["silence_threshold_dbfs"], -45)
+        self.assertEqual(ducking["speech"]["silence_min_duration_s"], 0.3)
+        self.assertEqual(ducking["speech"]["max_fragments"], 20_000)
+        self.assertEqual(ducking["errors"][:3], ["ANALYSIS_REQUIRED", "ANALYSIS_STALE", "ANALYSIS_INVALID"])
+        self.assertIs(ducking["validate_reads_analysis"], False)
+
+    def test_version_is_2_13_0_in_the_package_metadata_and_in_the_cli(self) -> None:
+        """Versão minor vigente igual no pacote, CLI e inventário: 2.24.0 (proxy das camadas com alfa e quadro de plano longo; antes, 2.23.1, correções da revisão)."""
 
         metadata = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["project"]["version"], "2.8.0")
-        self.assertEqual(CLI_VERSION, "2.8.0")
+        self.assertEqual(metadata["project"]["version"], "2.24.0")
+        self.assertEqual(CLI_VERSION, "2.24.0")
         self.assertEqual(metadata["project"]["version"], CLI_VERSION)
         with workspace_tempdir() as root:
             data = collect_capabilities(root)
@@ -788,6 +947,8 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(gpu["automatic_proxy"]["preset"], proxy_module.PROXY_GPU_PRESET)
         self.assertEqual(gpu["automatic_proxy"]["cq"], proxy_module.PROXY_GPU_CQ)
         self.assertEqual(gpu["automatic_proxy"]["fallback"], "libx264")
+        self.assertEqual(gpu["automatic_proxy"]["alpha"], {"encoder": "prores_ks", "profile": "4444",
+                                                           "pixel_format": "yuva444p10le", "decode": "cpu"})
         self.assertEqual(gpu["automatic_proxy"]["parallel"], {"gpu": ui_review.AUTO_PROXY_PARALLEL_GPU,
                                                               "cpu": ui_review.AUTO_PROXY_PARALLEL_CPU})
         self.assertEqual(gpu["legacy_stream_and_frame"], "cpu")
@@ -882,9 +1043,17 @@ class CapabilitiesTests(unittest.TestCase):
             interface["source_mode"],
             {"kinds": list(live.SOURCE_VIEW_KINDS), "max_side_full_px": live.SOURCE_MAX_SIDE, "canvas": "source"},
         )
-        # A edição editorial é só leitura; mídia temporária é descrita em `review`.
-        self.assertIs(interface["read_only"], True)
-        self.assertEqual(interface["writes"], ["approval.json"])
+        # Desde a 2.20.0 (P7) a revisão grava também o texto de uma legenda do plano exibido; mídia temporária é descrita em `review`.
+        self.assertIs(interface["read_only"], False)
+        self.assertEqual(interface["writes"], ["approval.json", "plan.json"])
+        self.assertEqual(interface["caption_edit"]["route"], "/api/captions/text")
+        self.assertEqual(interface["review"]["preload"]["status"]["returns"][-4:],
+                         ["measuring", "measuring_progress", "gain_provisional", "audio_gain_db"])
+        self.assertIn("/api/captions/text", [route.path for route in ui_server.ROUTES])
+        self.assertEqual(interface["caption_edit"]["writes_only"], "captions.items[].text of the displayed plan")
+        self.assertEqual(interface["caption_edit"]["max_text_chars"], plan_schema.MAX_CAPTION_TEXT_CHARS)
+        self.assertEqual(interface["caption_edit"]["conflict"], "PLAN_CHANGED")
+        self.assertIs(interface["caption_edit"]["agent_must_reread_plan"], True)
         # Valores da spec escritos à parte, para uma troca de constante não passar calada.
         self.assertEqual(interface["host"], "127.0.0.1")
         self.assertEqual(resolutions["allowed"], ["full", "1/2", "1/3", "1/4"])
@@ -992,6 +1161,19 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(approve["schema_version"], 2)
         self.assertEqual(approve["record_fields"], ["approved_at", "plan_sha256", "schema_version", "sources"])
         self.assertEqual(approve["source_fields"], ["sha256", "source_id"])
+        # Registro v3 da phase 21 (texto, LUT, look ou faixa cheia), escrito à parte.
+        self.assertEqual(
+            approve["binding"],
+            {
+                "schema_version": 3,
+                "record_fields": ["approved_at", "fonts", "luts", "plan_sha256", "schema_version", "sources"],
+                "font_fields": ["name", "sha256"],
+                "lut_fields": ["path", "sha256"],
+                "envelope_fields": ["approved_at", "artifact_path", "fonts", "luts", "plan_sha256", "relative_artifact_path", "sources"],
+                "binds": ["fonts", "luts"],
+                "applies_when": ["text_layer", "captions", "input_lut", "look", "full_range_source"],
+            },
+        )
         # A preview é só exportação opcional, sem efeito na aprovação, e a full lê só plano e fontes.
         preview = data["operations"]["render_preview"]
         self.assertIs(preview["optional"], True)
@@ -1027,7 +1209,10 @@ class CapabilitiesTests(unittest.TestCase):
         )
 
         self.assertEqual(selection["flag"], "--plan")
-        self.assertEqual(selection["commands"], ["plan validate", "approve", "render preview", "render full", "proxy build"])
+        self.assertEqual(
+            selection["commands"],
+            ["plan validate", "approve", "render preview", "render full", "render captions", "proxy build"],
+        )
         self.assertEqual(selection["optional"], ["workdir", "plan"])
         self.assertEqual(selection["default"], "plan.json")
         self.assertEqual(selection["location"], "plans/<name>/plan.json")
@@ -1060,9 +1245,12 @@ class CapabilitiesTests(unittest.TestCase):
                          ("per_page", False, "plan.json", "plan"))
         self.assertEqual(selection["query_routes"], sorted(
             route.path for route in ui_server.ROUTES if "plan" in route.query_optional))
-        self.assertEqual(selection["body_routes"], ["/api/approve", "/api/review/open"])
+        # 2.19.0 e 2.20.0: a lista de pedidos e a edição da legenda também levam o plano da página no corpo.
+        self.assertEqual(selection["body_routes"], ["/api/approve", "/api/captions/text", "/api/requests/text", "/api/review/open"])
+        # 2.21.0 (P2): a tira e os picos da fonte inteira também levam o plano da página na query.
         self.assertEqual(selection["query_routes"], ["/api/frame", "/api/selection", "/api/source/frame",
-                         "/api/source/selection", "/api/source/stream", "/api/state", "/api/stream"])
+                         "/api/source/peaks", "/api/source/selection", "/api/source/stream", "/api/source/strip",
+                         "/api/state", "/api/stream"])
         # Nome e teto são os de `--plan`, lidos das constantes de `workdir.py`.
         self.assertEqual(selection["name_pattern"], workdir_module.SOURCE_ID_PATTERN.pattern)
         self.assertEqual(selection["reserved_names"], sorted(workdir_module.RESERVED_WINDOWS_NAMES))
@@ -1081,7 +1269,8 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertIs(approve["ui"]["per_plan"], True)
         self.assertEqual(approve["ui"]["refuses_before_write"], ["SOURCE_ID_CONFLICT", "WORKDIR_INVALID"])
         self.assertIs(interface["approval"]["per_plan"], True)
-        self.assertEqual(interface["writes"], ["approval.json"])
+        # 2.20.0 (P7): a interface grava a aprovação e, só no texto de uma legenda, o `plan.json` do plano da página.
+        self.assertEqual(interface["writes"], ["approval.json", "plan.json"])
         self.assertNotIn("ui", data["plan_selection"]["commands"])
 
     def test_ui_states_and_public_codes_exist_in_the_code(self) -> None:

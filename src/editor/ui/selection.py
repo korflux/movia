@@ -14,7 +14,11 @@ Regras do mapeamento:
   sempre maior que a do vídeo) cruza o trecho, ele entra com `audio_cut` `j` ou `l` e sem vídeo;
 - camada: intervalo da camada dentro do trecho; texto com os primeiros 60 caracteres; vídeo em
   camada com o intervalo da fonte da parte selecionada;
-- legenda: uma entrada por ocorrência, com os tempos da fonte do item (`in_s` e `out_s`).
+- legenda: uma entrada por ocorrência, com os tempos da fonte do item (`in_s` e `out_s`);
+- trilha de `audio_tracks` (phase 17): só quando o plano as declara, `tracks` e a seção "Trilhas:" (antes de "Pedido:")
+  listam cada trilha que cruza o trecho, com fonte, `role` e os intervalos na fonte e na montagem; a trilha em `loop`
+  traz a repetição inteira da fonte (como nos usos) e a parte da montagem selecionada. Plano sem `audio_tracks` mantém
+  as chaves e o texto da 2.8.0.
 
 Formato do texto: PT-BR, uma linha por item, textos entre aspas em JSON (uma linha, escapes
 conhecidos), segundos com 3 casas e timecode `HH:MM:SS:FF` na taxa de saída; sem caminho absoluto
@@ -170,6 +174,36 @@ def _captions(snapshot: PlanSnapshot, start_s: float, end_s: float) -> list[dict
     return entries
 
 
+def _tracks(snapshot: PlanSnapshot, start_s: float, end_s: float) -> list[dict[str, Any]]:
+    """Trilhas de `audio_tracks` que cruzam o trecho, com a parte da montagem e o intervalo correspondente na fonte.
+
+    Lê a trilha validada (`validation["audio_tracks"]`, com `in_s` e `out_s` da fonte resolvidos). Sem `loop` a fonte
+    acompanha a parte (`in_s` mais o deslocamento dentro da trilha); com `loop` é a repetição inteira (`in_s` a
+    `out_s`), porque a parte toca em cada volta, e a montagem é a parte selecionada.
+    """
+
+    entries: list[dict[str, Any]] = []
+    for index, track in enumerate(snapshot.validation.get("audio_tracks") or [], start=1):
+        part = _overlap(float(track["start_s"]), float(track["end_s"]), start_s, end_s)
+        if part is None:
+            continue
+        loop = bool(track["loop"])
+        offset = float(track["in_s"]) - float(track["start_s"])
+        entries.append(
+            {
+                "index": index,
+                "source_id": track["source_id"],
+                "role": track["role"],
+                "loop": loop,
+                "source_in_s": _round(track["in_s"] if loop else part[0] + offset),
+                "source_out_s": _round(track["out_s"] if loop else part[1] + offset),
+                "start_s": _round(part[0]),
+                "end_s": _round(part[1]),
+            }
+        )
+    return entries
+
+
 def _bullets(lines: list[str]) -> list[str]:
     """Itens de uma seção do texto, ou `- nenhum` para a seção vazia (a estrutura do bloco não muda)."""
 
@@ -223,6 +257,17 @@ def _text(selection: dict[str, Any]) -> str:
             caption_lines.append(
                 f'- Legenda {caption["item"]}: {json.dumps(caption["text"], ensure_ascii=False)}'
             )
+    track_lines = []
+    for track in selection.get("tracks", ()):
+        where = (
+            f'{format_timecode(track["start_s"], frame_rate)} a {format_timecode(track["end_s"], frame_rate)} '
+            f'({track["start_s"]:.3f} s a {track["end_s"]:.3f} s)'
+        )
+        placement = f"na montagem, em loop, de {where}" if track["loop"] else f"na montagem de {where}"
+        track_lines.append(
+            f'- Trilha {track["index"]} ({track["role"]}): fonte "{track["source_id"]}", '
+            f'{track["source_in_s"]:.3f} s a {track["source_out_s"]:.3f} s da fonte, {placement}'
+        )
     lines = [
         "Trecho da montagem",
         f'Trabalho: {selection["workdir_name"]}',
@@ -239,6 +284,7 @@ def _text(selection: dict[str, Any]) -> str:
         *_bullets(layer_lines),
         "Legendas:",
         *_bullets(caption_lines),
+        *(["Trilhas:", *_bullets(track_lines)] if "tracks" in selection else []),
         "Pedido:",
     ]
     return "\n".join(lines)
@@ -268,6 +314,9 @@ def describe_selection(
         "layers": _layers(snapshot, start_s, end_s),
         "captions": _captions(snapshot, start_s, end_s),
     }
+    if snapshot.document.get("audio_tracks"):
+        # Aditivo: a chave e a seção só existem quando o plano declara trilhas (plano sem elas é o da 2.8.0).
+        selection["tracks"] = _tracks(snapshot, start_s, end_s)
     selection["text"] = _text(selection)
     return selection
 
@@ -324,6 +373,7 @@ def _source_parts(
             {
                 "kind": use["kind"],
                 "index": use["index"],
+                **({"role": use["role"]} if "role" in use else {}),
                 "loop": use["loop"],
                 "source_in_s": _round(part[0]),
                 "source_out_s": _round(part[1]),
@@ -337,12 +387,13 @@ def _source_parts(
 
 
 def _part_label(part: dict[str, Any]) -> str:
-    """Nome da parte usada: segmento, áudio do segmento ou camada de vídeo, com o índice de base 1."""
+    """Nome da parte usada: segmento, áudio do segmento, camada de vídeo ou trilha de `audio_tracks`, com o índice de base 1."""
 
     return {
         "segment": f'Segmento {part["index"]}',
         "audio": f'Áudio do segmento {part["index"]}',
         "layer": f'Camada {part["index"]} (vídeo)',
+        "track": f'Trilha {part["index"]} ({part.get("role")})',
     }[part["kind"]]
 
 

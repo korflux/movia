@@ -4,59 +4,97 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Editor, revisão da montagem</title>
-<link rel="icon" href="data:,">
+<!-- Favicon embutido: o navegador pede o ícone sem o cookie de sessão, então um estático daria 401; `data:` é aceito
+     pela CSP (`img-src`). Símbolo com vão largo (14u) para continuar aberto em 16 px, em base64 (o SVG não referencia
+     nenhuma outra origem). -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA4OCAxMDAiPjxwYXRoIGZpbGw9IiNlZWYwZjIiIGQ9Ik0wIDBMNDIgMjMuODZWNzYuMTRMMCAxMDBaIi8+PHBhdGggZmlsbD0iI2ZmNmEzZCIgZD0iTTU2IDMxLjgyTDg4IDUwTDU2IDY4LjE4WiIvPjwvc3ZnPg==">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<!-- Tela de revisão, modos Montagem e Fonte (design.md). Sem script em linha: a CSP só aceita /static/. A ordem
+<!-- Tela de revisão, modos Montagem e Fonte (marca MovIA, docs/design/telas). Sem script em linha: a CSP só aceita /static/. A ordem
      do DOM é a ordem de leitura e de Tab do design: barra superior, lista de fontes (só no modo Fonte), transporte
      (dentro do palco), timeline ou barra de uso, painel do trecho. O CSS posiciona a lista à esquerda e o painel à
      direita do palco sem alterar essa ordem. -->
 
-<!-- Sprite de ícones local (sem biblioteca): só os controles universais do player e o recolher do painel. -->
+<!-- Sprite local (sem biblioteca): o símbolo MovIA (play cortado, duas peças com a cor por variável, porque o <use>
+     não deixa o CSS alcançar os paths) e os ícones da interface na grade 24, em traço; o estilo do traço vem de `.icon`. -->
 <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
-  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/></symbol>
-  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" fill="currentColor" stroke="none"/></symbol>
-  <symbol id="i-cut-prev" viewBox="0 0 24 24"><path d="M6 5v14M19 6l-8 6 8 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-cut-next" viewBox="0 0 24 24"><path d="M18 5v14M5 6l8 6-8 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-frame-prev" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-frame-next" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 010 6M18 6.5a8 8 0 010 11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-video" viewBox="0 0 24 24"><path d="M3.5 7h11v10h-11zM14.5 10.5l6-3v9l-6-3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
-  <symbol id="i-audio" viewBox="0 0 24 24"><path d="M4 12h2M8 8v8M12 5v14M16 8v8M20 12h-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
-  <symbol id="i-panel" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM15 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+  <symbol id="m" viewBox="0 0 88 100">
+    <path fill="var(--m-base, #eef0f2)" d="M0 0L46 26.14V73.86L0 100Z"/>
+    <path fill="var(--m-tip, #ff6a3d)" d="M56 31.82L88 50L56 68.18Z"/>
+  </symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5v14l11.5-7z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5.5v13M16 5.5v13"/></symbol>
+  <symbol id="i-cut-prev" viewBox="0 0 24 24"><path d="M5.5 5v14M19 6.5l-9 5.5 9 5.5z"/></symbol>
+  <symbol id="i-cut-next" viewBox="0 0 24 24"><path d="M18.5 5v14M5 6.5l9 5.5-9 5.5z"/></symbol>
+  <symbol id="i-frame-prev" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6"/></symbol>
+  <symbol id="i-frame-next" viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 010 6M18 6.5a8 8 0 010 11"/></symbol>
+  <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><path d="M3.5 6.5h11v11h-11zM14.5 10.5l6-3v9l-6-3z"/></symbol>
+  <symbol id="i-audio" viewBox="0 0 24 24"><path d="M4 12h1M8 8.5v7M12 5v14M16 8.5v7M20 12h-1"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 6.5V5h14v1.5M12 5v14M9 19h6"/></symbol>
+  <symbol id="i-captions" viewBox="0 0 24 24"><path d="M3.5 6h17v12h-17zM7 11h4M13 11h4M7 14.5h7"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 4l8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM15 5v14"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-assembly" viewBox="0 0 24 24"><path d="M3.5 7h7M13.5 7h7M3.5 12h4M10.5 12h10M3.5 17h11M17.5 17h3"/></symbol>
+  <symbol id="i-source" viewBox="0 0 24 24"><path d="M5 4h14v16H5zM9 4v16M15 4v16M5 8.5h4M5 15.5h4M15 8.5h4M15 15.5h4"/></symbol>
+  <symbol id="i-plan" viewBox="0 0 24 24"><path d="M6.5 3.5h7.5l4 4v13h-11.5zM14 3.5v4h4M9.5 12h5M9.5 15.5h5"/></symbol>
+  <symbol id="i-copy-ai" viewBox="0 0 24 24"><path d="M9 3.5h6v3H9zM7 5H5.5v15.5h13V5H17M12 10l1 2.3 2.3 1-2.3 1-1 2.2-1-2.2-2.3-1 2.3-1z"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4l9 16H3zM12 10v4M12 17h.01"/></symbol>
+  <symbol id="i-error" viewBox="0 0 24 24"><path d="M12 3.5a8.5 8.5 0 110 17 8.5 8.5 0 010-17zM9 9l6 6M15 9l-6 6"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M19 12a7 7 0 11-2.05-4.95M19 4.5V9h-4.5"/></symbol>
+  <symbol id="i-loud" viewBox="0 0 24 24"><path d="M4 16.5a8 8 0 1116 0M12 16.5l4-5"/></symbol>
+  <symbol id="i-color" viewBox="0 0 24 24"><path d="M12 4a8 8 0 110 16 8 8 0 010-16zM12 4v16M12 9h7.5M12 14.5h7.5"/></symbol>
+  <symbol id="i-aspect" viewBox="0 0 24 24"><path d="M3.5 7h11v10h-11zM17 5h3.5v14H17"/></symbol>
+  <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+  <symbol id="i-select" viewBox="0 0 24 24"><path d="M6 4v16M18 4v16M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3"/></symbol>
 </svg>
 
 <div id="app" class="shell" data-panel="open">
 
-  <!-- Barra superior (44px): trabalho, hash do plano, selo de aprovação, modo, resolução, aprovar e recolher do painel. -->
+  <!-- Barra superior em três zonas (T01, T12): à esquerda o símbolo, o trabalho e o plano; no centro os modos, sempre
+       centralizados; à direita o selo de versão, Aprovar e o recolher do painel. O selo junta o hash do plano, "Versão
+       desatualizada" e a situação da aprovação: o CSS mostra um rótulo por vez, nesta ordem, e "Rascunho" quando não há
+       aprovação nem versão desatualizada; os elementos e o que o JS escreve neles continuam os mesmos. -->
   <header id="topbar" class="zone zone-topbar">
-    <h1 id="workdir-name" class="workdir">Editor</h1>
-    <!-- Plano exibido por esta página (phase 12): a raiz (plan.json) ou um plano de plans/. Só aparece quando o trabalho tem
-         planos extras; o plano inválido leva "inválido" no próprio texto da opção, não só na cor. -->
-    <div id="plan-picker" class="plan-picker" hidden>
-      <label for="plan-select" class="sr-only">Plano do trabalho</label>
-      <select id="plan-select" class="select" title="Plano exibido nesta página"></select>
+    <div class="top-start">
+      <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#m"/></svg>
+      <h1 id="workdir-name" class="workdir">Editor</h1>
+      <!-- Plano exibido por esta página (phase 12): a raiz (plan.json) ou um plano de plans/. Só aparece quando o trabalho tem
+           planos extras; o plano inválido leva "inválido" no próprio texto da opção, não só na cor. -->
+      <span class="crumb-sep" aria-hidden="true">/</span>
+      <div id="plan-picker" class="plan-picker" hidden>
+        <svg class="icon icon-small" aria-hidden="true"><use href="#i-plan"/></svg>
+        <label for="plan-select" class="sr-only">Plano do trabalho</label>
+        <select id="plan-select" class="select" title="Plano exibido nesta página"></select>
+      </div>
     </div>
-    <span id="plan-hash" class="hash mono" hidden></span>
-    <span id="stale-badge" class="badge badge-warn" title="Versão desatualizada" hidden>Versão desatualizada</span>
-    <!-- Selo da aprovação (T6): "Aprovado às HH:MM", "Aprovação desatualizada" ou "Verificando aprovação…"; some sem aprovação. -->
-    <span id="approval-seal" class="badge" role="status" hidden></span>
-    <div id="mode-group" class="seg" role="radiogroup" aria-label="Modo de revisão">
-      <label class="seg-item"><input type="radio" name="mode" value="assembly" checked><span>Montagem</span></label>
-      <label class="seg-item" title="Conferir cada fonte inteira, com o que a montagem usa e descarta"><input type="radio" name="mode" value="source"><span>Fonte</span></label>
+    <div id="mode-group" class="seg seg-tabs top-center" role="radiogroup" aria-label="Modo de revisão">
+      <label class="seg-item"><input type="radio" name="mode" value="assembly" checked><span><svg class="icon icon-small" aria-hidden="true"><use href="#i-assembly"/></svg>Montagem</span></label>
+      <label class="seg-item" title="Conferir cada fonte inteira, com o que a montagem usa e descarta"><input type="radio" name="mode" value="source"><span><svg class="icon icon-small" aria-hidden="true"><use href="#i-source"/></svg>Fonte</span></label>
     </div>
-    <div id="res-group" class="seg" role="radiogroup" aria-label="Resolução do player"></div>
-    <span class="grow"></span>
-    <!-- Único botão primário da tela (T6). Abaixo de 1024px o rótulo curto ocupa o lugar do longo, por CSS. -->
-    <button id="btn-approve" class="btn btn-primary" type="button" aria-haspopup="dialog" aria-controls="approve-dialog" disabled>
-      <span class="label-full">Aprovar esta versão</span><span class="label-short">Aprovar</span>
-    </button>
-    <button id="panel-toggle" class="icon-btn" type="button" aria-controls="panel" aria-expanded="true"
-            aria-label="Painel do trecho (\)" title="Painel do trecho (\)">
-      <svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg>
-    </button>
+    <div class="top-end">
+      <span id="version-seal" class="version-seal">
+        <i class="seal-dot" aria-hidden="true"></i>
+        <span id="stale-badge" class="seal-label seal-outdated" title="Versão desatualizada" hidden>Versão desatualizada</span>
+        <!-- Selo da aprovação (T6): "Aprovado às HH:MM", "Aprovação desatualizada" ou "Verificando aprovação…"; some sem aprovação. -->
+        <span id="approval-seal" class="seal-label" role="status" hidden></span>
+        <span class="seal-label seal-draft">Rascunho</span>
+        <span id="plan-hash" class="hash mono" hidden></span>
+      </span>
+      <!-- Único botão primário da barra (T6), na cor Corte da decisão humana. O rótulo curto ocupa o lugar
+           do longo, por CSS (abaixo de 1280px). -->
+      <button id="btn-approve" class="btn btn-primary" type="button" aria-haspopup="dialog" aria-controls="approve-dialog" disabled>
+        <svg class="icon icon-small" aria-hidden="true"><use href="#i-check"/></svg>
+        <span class="label-full">Aprovar esta versão</span><span class="label-short">Aprovar</span>
+      </button>
+      <button id="panel-toggle" class="icon-btn" type="button" aria-controls="panel" aria-expanded="true"
+              aria-label="Painel do trecho (\)" title="Painel do trecho (\)">
+        <svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg>
+      </button>
+    </div>
   </header>
 
   <!-- Faixa de estado (32px, só com aviso ou erro) e aviso de tela pequena (só abaixo de 720px, por CSS). -->
@@ -67,13 +105,19 @@
 
   <!-- Lista de fontes (modo Fonte, a partir de 1280px): uma linha por fonte de vídeo ou áudio do plano. -->
   <nav id="sources" class="zone zone-sources" aria-label="Fontes do plano">
-    <h2 class="panel-title">Fontes</h2>
+    <!-- Cabeçalho da lista (T06): título em caixa alta com o total de fontes à direita, preenchido por sources.js. -->
+    <div class="sources-head"><h2 class="panel-title">Fontes</h2><span id="source-count" class="section-count" aria-hidden="true"></span></div>
     <ul id="source-list" class="source-list"></ul>
     <p id="source-list-empty" class="panel-empty source-list-empty" hidden>Este plano não tem fontes de vídeo nem de áudio.</p>
   </nav>
 
   <!-- Palco: player (vídeo e quadro de scrub sobrepostos) e barra de transporte colada embaixo. -->
   <main id="stage" class="zone zone-stage">
+    <!-- Origem da fonte aberta pelo duplo clique num bloco (P1, A01), com a volta ao mesmo ponto da montagem. -->
+    <div id="source-origin" class="source-origin" hidden>
+      <span id="source-origin-text" class="source-origin-text"></span>
+      <button id="source-origin-back" class="link-btn" type="button">Voltar para a montagem</button>
+    </div>
     <!-- Abaixo de 1280px a lista de fontes vira este seletor, acima do player. -->
     <div class="source-picker">
       <label for="source-select" class="sr-only">Fonte</label>
@@ -82,32 +126,36 @@
     <div id="player" class="player">
       <video id="video" playsinline preload="auto"></video>
       <img id="scrub" class="scrub" alt="Quadro composto na posição do cursor" hidden>
-      <span id="proxy-badge" class="proxy-badge" hidden title="Esta resolução lê a cópia leve (proxy) das fontes">Proxy</span>
+      <!-- Cantos do player (T01): à esquerda a proporção e o tamanho da full; à direita a resolução do player e o selo
+           proxy, que saíram da barra superior. -->
+      <span id="player-aspect" class="player-chip chip-start mono" hidden></span>
+      <div class="player-chip chip-end">
+        <div id="res-group" class="seg seg-flat" role="radiogroup" aria-label="Resolução do player"></div>
+        <span id="proxy-badge" class="proxy-badge" hidden title="Esta resolução lê a cópia leve (proxy) das fontes">Proxy</span>
+      </div>
       <div id="player-audio-label" class="audio-label" hidden>
         <span id="player-audio-name" class="audio-name"></span>
         <span class="audio-note">Fonte de áudio, sem imagem</span>
       </div>
       <div id="spinner" class="spinner" role="status" aria-label="Carregando" hidden></div>
-      <p id="review-status" class="review-status" role="status" aria-live="polite" hidden></p>
-      <!-- Phase 15: aviso persistente enquanto o servidor mede a sonoridade do episódio; o áudio fica mudo até acabar. -->
-      <p id="loudness-notice" class="loudness-notice" role="status" aria-live="polite" hidden>
-        <svg class="icon" aria-hidden="true"><use href="#i-volume-off"/></svg>
-        <span>Medindo sonoridade. O áudio fica mudo até a medição terminar.</span>
-      </p>
+      <!-- Erro do player (T15): cobre o vídeo, com ícone, a mensagem segura e Tentar de novo. -->
       <div id="player-error" class="overlay-msg" role="alert" hidden>
+        <svg class="icon overlay-icon" aria-hidden="true"><use href="#i-error"/></svg>
         <p id="player-error-text"></p>
-        <button id="player-retry" class="btn" type="button">Tentar de novo</button>
+        <button id="player-retry" class="btn" type="button"><svg class="icon icon-small" aria-hidden="true"><use href="#i-retry"/></svg>Tentar de novo</button>
       </div>
       <p id="player-empty" class="overlay-msg empty-state" hidden></p>
     </div>
+    <!-- Transporte (T01): navegação à esquerda, timecode no centro, seleção, ritmo e volume à direita. -->
     <div id="transport" class="transport" role="toolbar" aria-label="Controles de reprodução">
+      <div class="transport-start">
       <button id="btn-cut-prev" class="icon-btn" type="button" aria-label="Corte anterior (↑)" title="Corte anterior (↑)">
         <svg class="icon" aria-hidden="true"><use href="#i-cut-prev"/></svg>
       </button>
       <button id="btn-frame-prev" class="icon-btn" type="button" aria-label="Quadro anterior (←)" title="Quadro anterior (←)">
         <svg class="icon" aria-hidden="true"><use href="#i-frame-prev"/></svg>
       </button>
-      <button id="btn-play" class="icon-btn" type="button" aria-label="Reproduzir (Espaço)" title="Reproduzir (Espaço)">
+      <button id="btn-play" class="icon-btn play-btn" type="button" aria-label="Reproduzir (Espaço)" title="Reproduzir (Espaço)">
         <svg class="icon" aria-hidden="true"><use id="play-icon" href="#i-play"/></svg>
       </button>
       <button id="btn-frame-next" class="icon-btn" type="button" aria-label="Quadro seguinte (→)" title="Quadro seguinte (→)">
@@ -116,11 +164,12 @@
       <button id="btn-cut-next" class="icon-btn" type="button" aria-label="Corte seguinte (↓)" title="Corte seguinte (↓)">
         <svg class="icon" aria-hidden="true"><use href="#i-cut-next"/></svg>
       </button>
+      </div>
       <span id="timecode" class="timecode mono" role="timer" aria-label="Posição na montagem">
         <span id="tc-current">00:00:00:00</span><span class="tc-sep"> / </span><span id="tc-total" class="tc-total">00:00:00:00</span>
       </span>
-      <button id="btn-play-selection" class="btn" type="button" hidden title="Reproduzir só o trecho selecionado">Reproduzir seleção</button>
-      <span class="grow"></span>
+      <div class="transport-end">
+      <button id="btn-play-selection" class="btn btn-small btn-selection" type="button" hidden title="Reproduzir só o trecho selecionado">Reproduzir seleção</button>
       <!-- Velocidade da Montagem (Phase 9): três rádios nativos (Tab entra no grupo, setas trocam), a velocidade ativa
            é o rádio marcado e a tecla V alterna. Os valores repetem `PLAYBACK_SPEEDS` de store.js; no modo Fonte o
            player desabilita o grupo e mostra 1x. -->
@@ -133,6 +182,7 @@
         <svg class="icon" aria-hidden="true"><use id="volume-icon" href="#i-volume"/></svg>
       </button>
       <input id="volume" class="range" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+      </div>
     </div>
   </main>
 
@@ -156,30 +206,85 @@
 
   <!-- Painel do trecho (320px, recolhível): lista o que há na seleção e copia o contexto para a IA. -->
   <aside id="panel" class="zone zone-panel" aria-label="Trecho">
-    <h2 id="panel-title" class="panel-title">Trecho</h2>
-    <div id="panel-body" class="panel-body"></div>
-    <div class="panel-foot">
-      <div id="manual-copy" class="manual-copy" hidden>
-        <p id="manual-copy-note">Não foi possível usar a área de transferência. Copie o texto abaixo (Ctrl+C).</p>
-        <textarea id="manual-text" readonly rows="7" aria-labelledby="manual-copy-note"></textarea>
+    <!-- Abas do painel (P6, A06): Trecho (o de sempre) e Pedidos (a lista de pedidos para a IA, de requests.js). Setas
+         trocam de aba; só a aba escolhida entra na ordem de Tab. -->
+    <div class="panel-tabs" role="tablist" aria-label="Painel">
+      <button id="tab-range" class="panel-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-range">Trecho</button>
+      <button id="tab-requests" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-requests" tabindex="-1">Pedidos <span id="requests-count" class="tab-count" hidden></span></button>
+    </div>
+    <div id="panel-range" class="panel-view" role="tabpanel" aria-labelledby="tab-range">
+      <div class="panel-head">
+        <h2 id="panel-title" class="panel-title">Trecho</h2>
+        <!-- Limpar a seleção (T02): o mesmo que o Esc, visível só com alguma marca. -->
+        <button id="panel-clear" class="btn btn-small btn-ghost" type="button" hidden title="Limpar a seleção (Esc)">Limpar <kbd class="kbd">Esc</kbd></button>
       </div>
-      <button id="btn-copy" class="btn btn-wide" type="button" disabled title="Copiar o trecho para colar no pedido à IA (Ctrl+Shift+C)">Copiar para IA</button>
+      <div id="panel-body" class="panel-body"></div>
+      <div class="panel-foot">
+        <div id="manual-copy" class="manual-copy" hidden>
+          <p id="manual-copy-note">Não foi possível usar a área de transferência. Copie o texto abaixo (Ctrl+C).</p>
+          <textarea id="manual-text" readonly rows="7" aria-labelledby="manual-copy-note"></textarea>
+        </div>
+        <!-- Copiar para IA (T02): o botão principal do painel, na cor Agente (o que vai para a IA), com o atalho e a frase de
+             apoio (S6). -->
+        <button id="btn-copy" class="btn btn-wide btn-agent" type="button" disabled title="Copiar o trecho para colar no pedido à IA (Ctrl+Shift+C)">
+          <svg class="icon icon-small" aria-hidden="true"><use href="#i-copy-ai"/></svg>Copiar para IA<kbd class="kbd" aria-hidden="true">Ctrl Shift C</kbd>
+        </button>
+        <p class="panel-hint">Copia o trecho para colar no pedido à IA.</p>
+      </div>
+    </div>
+    <div id="panel-requests" class="panel-view" role="tabpanel" aria-labelledby="tab-requests" hidden>
+      <p id="requests-head" class="requests-head"></p>
+      <div class="panel-body">
+        <ul id="requests-list" class="requests-list"></ul>
+        <p id="requests-empty" class="panel-empty">Nenhum pedido ainda. Use o botão direito na timeline (ou a tecla Menu) para excluir ou alterar um item, o quadro do cursor ou o trecho marcado.</p>
+      </div>
+      <div class="panel-foot">
+        <button id="btn-copy-requests" class="btn btn-wide btn-agent" type="button" disabled>
+          <svg class="icon icon-small" aria-hidden="true"><use href="#i-copy-ai"/></svg>Copiar pedidos para IA
+        </button>
+        <button id="btn-clear-requests" class="btn btn-ghost" type="button" disabled>Limpar lista</button>
+      </div>
     </div>
   </aside>
+
+  <!-- Barra de estado (T01, T13, T14): o que o sistema está fazendo, numa linha fixa no rodapé. Trechos preparados, medição
+       de sonoridade e cor aproximada saíram de cima do vídeo e vêm para cá, com os mesmos ids, papéis e textos; o erro geral
+       continua na faixa logo abaixo da barra superior. -->
+  <footer id="footbar" class="zone zone-foot">
+    <span id="plan-health" class="foot-item" hidden><i class="foot-dot" aria-hidden="true"></i>Plano válido</span>
+    <p id="review-status" class="foot-item review-status" role="status" aria-live="polite" hidden></p>
+    <!-- Phase 15: aviso persistente enquanto o servidor mede a sonoridade do episódio; o áudio fica mudo até acabar. -->
+    <p id="loudness-notice" class="foot-item foot-warn loudness-notice" role="status" aria-live="polite" hidden>
+      <svg class="icon icon-small" aria-hidden="true"><use id="loudness-icon" href="#i-volume-off"/></svg>
+      <span id="loudness-text">Medindo sonoridade. O áudio fica mudo até a estimativa.</span>
+      <!-- S4: andamento da medição, quando o servidor já o informa. -->
+      <span id="loudness-progress" class="foot-progress" hidden><i id="loudness-bar"></i></span><span id="loudness-percent" class="foot-percent"></span>
+    </p>
+    <!-- Phase 21: aviso enquanto a revisão está numa fração e o plano usa LUT; a fração aplica a LUT, mas só o Full dá a cor exata. -->
+    <p id="color-notice" class="foot-item foot-warn color-notice" role="status" aria-live="polite" hidden>
+      <svg class="icon icon-small" aria-hidden="true"><use href="#i-color"/></svg>
+      <span>Cor aproximada nesta resolução; use Full para conferir a LUT.</span>
+    </p>
+    <span class="grow"></span>
+    <span class="foot-item foot-server">Servidor local · 127.0.0.1</span>
+  </footer>
 </div>
 
 <!-- Popup de aprovação (T6): `<dialog>` modal nativo (o resto da página fica inerte), com Tab preso e foco devolvido
      ao botão por `approval.js`. O resumo mostra a versão que a tela exibia ao abrir. -->
 <dialog id="approve-dialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="approve-title" aria-describedby="approve-body" tabindex="-1">
+  <!-- T11: o símbolo numa insígnia na cor Corte, o título e, logo abaixo, a frase que explica o efeito; depois os fatos da
+       versão e o aviso de proxy. A frase continua dentro de #approve-body, que descreve o diálogo para o leitor de tela. -->
+  <span class="modal-badge" aria-hidden="true"><svg class="brand-mark"><use href="#m"/></svg></span>
   <h2 id="approve-title" class="modal-title">Aprovar esta versão?</h2>
   <div id="approve-body" class="modal-body">
-    <dl class="range-box">
+    <p class="modal-subtitle">A full será renderizada a partir desta versão.</p>
+    <dl class="modal-facts">
       <dt>Arquivo</dt><dd id="approve-file" class="mono"></dd>
       <dt>Plano</dt><dd id="approve-hash" class="mono"></dd>
       <dt>Duração</dt><dd id="approve-duration" class="mono"></dd>
     </dl>
-    <p id="approve-proxy" class="modal-warn" hidden>Visualizado com proxy</p>
-    <p>A full será renderizada a partir desta versão.</p>
+    <p id="approve-proxy" class="modal-warn" hidden><svg class="icon icon-small" aria-hidden="true"><use href="#i-warn"/></svg>Visualizado com proxy</p>
   </div>
   <div class="modal-actions">
     <button id="approve-cancel" class="btn" type="button">Cancelar</button>

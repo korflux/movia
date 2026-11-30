@@ -254,6 +254,17 @@ def analyze_transcription(
             "audio_codec": source.audio_codec,
             "video_codec": source.video_codec,
         },
+        # Com que a transcrição foi feita (2.24.0, aditivo, `schema_version` segue 1): os tempos de palavra, que alimentam
+        # legendas e `cuts suggest`, variam com o modelo, e sem isto não se sabia pelo disco se duas transcrições são
+        # comparáveis. `device` é o que rodou: o retorno à CPU acontece em `resolve_config`, antes de carregar o modelo.
+        "engine": {
+            "backend": "faster-whisper",
+            "model": config.model_name,
+            "device": config.device,
+            "compute_type": config.compute_type,
+            "language_requested": normalized_language,
+            "word_timestamps": True,
+        },
         "transcription": transcription,
     }
     publish_atomic(layout, _serialize_artifact(artifact))

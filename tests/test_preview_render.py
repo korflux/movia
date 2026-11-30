@@ -26,7 +26,7 @@ from editor.render.ffmpeg_graph import FfmpegGraph, _scaled_font_size, build_ffm
 from editor.render.full import render_full
 from editor.render.preview import render_preview
 from tests.test_full_render import temporary_leftovers
-from tests.support import remove_tree, require_fixtures, require_tools
+from tests.support import remove_tree, require_fixtures, require_tools, without_position_retiming
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -1005,7 +1005,7 @@ GOLDEN_WORKFLOW_FULL_TEXT_GRAPH_SHA256_1280 = (
     "58eecca65c6da5a2a8ed623a68b42920a42105b3c06e00f91fec81c2e2c088a1"
 )
 GOLDEN_WORKFLOW_FULL_TEXT_GRAPH_SHA256_320 = (
-    "345ad174f898289b166ba90bea5166f1a8837d57d71f3733a8132d54c831471c"
+    "7bff34b21f98217774c73409b1f0d74f8f23b87b04d2cda45bf0b047a6460341"
 )
 """`filter_complex` do plano do fixture `workflow` (texto "Paraty", `size_px` 32) em canvas 1280x720 e
 320x180, registrados com o código anterior à T3: a full de planos existentes não pode mudar (decisão 11).
@@ -1055,7 +1055,12 @@ recebe ganho (`audio_gain_db=None`), então o `volume` não aparece. Prova da tr
 print_format=none[anormalized]` e pelo rótulo de entrada do limiter (`[anormalized]aresample=192000,...` virou
 `[aglobal]aresample=192000,...`); vídeo, texto, camadas e a própria cadeia do limiter (`limit=0.562341`, sobreamostragem
 e `asetpts`) não mudaram. A preservação do que não normaliza tem prova própria em `tests/test_loudness.py` (A10 e A12:
-hashes da 2.6.0 para plano sem normalização nem limiter e para só limiter)."""
+hashes da 2.6.0 para plano sem normalização nem limiter e para só limiter).
+
+2.17.0: o de 320 foi regravado de 345ad174... porque a quebra do texto passou a usar a largura real dos glifos
+(`render/glyphs.py`). Em 320 px "Paraty" não cabe numa linha com nenhuma das duas regras: a largura média de 0,6 em
+partia em "Par" e "aty", a medida real parte em "Para" e "ty", no último caractere que cabe. Essa é a única diferença
+do texto (os dois grafos comparados sem o `asetpts` da 2.16.1). O de 1280 não muda: lá o texto cabe numa linha."""
 
 TEXT_SAMPLE_SECONDS = 0.7
 """Instante com o texto visível (as camadas dos planos desta seção vão de 0,2 s a 1,3 s)."""
@@ -1221,8 +1226,10 @@ class TextScaleTests(unittest.TestCase):
                         canvas_width=full_width,
                         canvas_height=canvas_height,
                     )
+                    # Sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`).
                     self.assertEqual(
-                        hashlib.sha256(full_graph.filter_complex.encode("utf-8")).hexdigest(), golden
+                        hashlib.sha256(without_position_retiming(full_graph.filter_complex).encode("utf-8")).hexdigest(),
+                        golden,
                     )
                     self.assertIn("fontsize=32:", full_graph.filter_complex)
 

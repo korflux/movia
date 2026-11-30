@@ -17,7 +17,9 @@ from ..contracts import CliError, EXIT_CODES
 from ..dependencies import is_regular_path
 from ..plan.schema import LANDSCAPE_ASPECT_RATIO, LANDSCAPE_RATIO_TOLERANCE, canvas_dimensions
 from ..plan.validation import (
+    attach_ducking_speech,
     check_source_ids,
+    source_warnings,
     load_validated_plan,
     read_workdir_plans,
     unreadable_plans_field,
@@ -260,11 +262,12 @@ def _require_encoders(has_audio: bool) -> None:
 def _create_staging_file(
     layout: PreviewLayout | FullLayout,
     artifact_name: str = "preview",
+    suffix: str = ".mp4",
 ) -> Path:
-    """Cria um temporário exclusivo dentro do trabalho para um render MP4."""
+    """Cria um temporário exclusivo dentro do trabalho para um render (MP4 por padrão; `suffix` é sempre constante interna)."""
 
     for _ in range(8):
-        candidate = layout.temporary / f".{artifact_name}-{uuid4().hex}.mp4"
+        candidate = layout.temporary / f".{artifact_name}-{uuid4().hex}{suffix}"
         try:
             with candidate.open("xb"):
                 pass
@@ -482,7 +485,8 @@ def _build_ffmpeg_arguments(
         if record["kind"] == "image":
             # Um quadro decodificado; o grafo repete a imagem já escalada, não a entrada image2.
             arguments.extend(["-framerate", "25"])
-        elif gpu_decode and record["kind"] == "video":
+        elif gpu_decode and record["kind"] == "video" and not record.get("video_alpha"):
+            # ProRes com alfa (MEDIA-02) não tem decode no NVDEC: lê pela CPU, sem depender do fallback.
             arguments.extend(["-hwaccel", dependencies.GPU_HWACCEL])
         if window is not None:
             # `seek_s` recua o pre-roll de áudio e vale 0 no início da fonte, onde a entrada
@@ -887,6 +891,8 @@ def render_preview(
     scan = read_workdir_plans(plan)
     document, validation = load_validated_plan(plan)
     unreadable = check_source_ids(scan)
+    # Com ducking, a fala das fontes de voz vem da análise antes de qualquer gravação (`ANALYSIS_REQUIRED`/`_STALE`).
+    attach_ducking_speech(plan.root, document, validation)
     layout = prepare_preview_layout(plan)
     read_paths, proxy_summary = _select_proxies(layout.root, document, validation, proxy)
     ensure_sources_do_not_alias_output(
@@ -937,5 +943,7 @@ def render_preview(
         },
         "decode": decode,
         "proxy": proxy_summary,
+        # Aditivo: os avisos das fontes pela regra única do `plan validate` (`source_warnings`); ausente sem aviso.
+        **({"warnings": warnings} if (warnings := source_warnings(validation["sources"])) else {}),
         **unreadable_plans_field(unreadable),
     }

@@ -4817,12 +4817,12 @@ class ReviewGpuProxyTests(UiTestCase):
         real = proxy_module._verify_proxy
         calls = []
 
-        def reject_first(original, produced):
+        def reject_first(original, produced, **options):
             """Reprova só a primeira verificação (a da saída de GPU); a da CPU segue a regra de sempre."""
             calls.append(True)
             if len(calls) == 1:
                 raise proxy_module._ProxyFailure("STREAM_MISMATCH")
-            return real(original, produced)
+            return real(original, produced, **options)
 
         with gpu_detected() as (_, requested), patch.object(proxy_module, "_verify_proxy", reject_first), \
                 self.manager_for(["a"]) as (manager, session, lease, snapshot, root):
@@ -4843,6 +4843,57 @@ class ReviewGpuProxyTests(UiTestCase):
             self.assertEqual(commands[0][commands[0].index("-c:v") + 1], "libx264")
             self.assertNotIn("-hwaccel", commands[0])
             self.assertEqual(len(detections), 1)
+
+    def test_an_alpha_layer_gets_a_prores_proxy_on_the_cpu_and_the_window_matches_the_original(self):
+        """Camada com alfa (MEDIA-02, 2.24.0): proxy ProRes 4444 pela CPU mesmo com GPU, e janela igual à do original.
+
+        A janela em 1/2 composta com a camada lida do proxy fica a menos de 3 níveis (de 255) por pixel, em média, da
+        composta com o original: o alfa e a cor chegam ao `overlay` como no original.
+        """
+        from tests.test_alpha_layer import make_large_alpha_mov
+
+        with gpu_detected() as (_, requested), ui_workdir() as root:
+            make_source(root / "sources" / "a.mp4", "1920x1080")
+            write_plan(root, ["a"])
+            make_large_alpha_mov(root / "sources" / "camada.mov", seconds=1.0)
+            document = json.loads((root / "plan.json").read_text(encoding="utf-8"))
+            document["sources"].append({"id": "camada", "kind": "video", "path": "sources/camada.mov"})
+            document["layers"].append({"type": "video", "start_s": 0, "end_s": 1, "x": 0, "y": 0, "width": 1, "height": 1,
+                                       "source_id": "camada", "in_s": 0, "out_s": 1, "fit": "contain"})
+            (root / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            snapshot = PlanState(root)._validate()
+            manager = ReviewManager(root, current=lambda: snapshot)
+            store = SessionStore()
+            session = store.open()
+            lease = manager.get(session, manager.open(session, snapshot, "1/2", 0)["lease"])
+            try:
+                record = next(item for item in snapshot.validation["sources"] if item["id"] == "camada")
+                self.assertIs(record.get("video_alpha"), True)
+                key = manager._source_key(record)
+                kind = "review-proxy-" + hashlib.sha256(repr(key).encode("utf-8")).hexdigest()
+                manager._build_proxy(lease, record, key, kind, threading.Event())
+                self.assertIn(key, manager._auto, "a camada com alfa não ganhou proxy")
+                (command,) = proxy_commands(requested)
+                self.assertEqual(command[command.index("-c:v") + 1], "prores_ks")
+                self.assertNotIn("-hwaccel", command, "fonte com alfa nunca passa pelo NVDEC")
+
+                def frames(read_paths):
+                    """PCM de vídeo RGB da janela de 25 quadros em 1/2 (960x540), lendo a camada do caminho dado."""
+                    render = live.prepare_review_video(root, snapshot.document, snapshot.validation, 0, 25, "1/2",
+                                                       read_paths=read_paths)
+                    with live.filter_script(root, render) as script:
+                        arguments = live.live_arguments(render, script, [
+                            "-map", f"[{render.graph.video_label}]", "-frames:v", "25", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                        return subprocess.run(["ffmpeg", *arguments], check=True, capture_output=True).stdout
+
+                original, reduced = frames({}), frames({"camada": manager._auto[key][0]})
+                self.assertEqual(len(original), len(reduced))
+                self.assertGreater(len(original), 0)
+                difference = sum(abs(a - b) for a, b in zip(original[::97], reduced[::97])) / len(original[::97])
+                self.assertLess(difference, 3.0, f"janela pelo proxy difere da do original: {difference:.2f}")
+            finally:
+                manager.close(session, lease.token)
+                store.close_all()
 
     def test_proxies_run_two_at_a_time_with_the_gpu_and_one_without_never_beyond_the_slots(self):
         for usable, expected in ((True, 2), (False, 1)):
@@ -5498,6 +5549,51 @@ class PreloadBudgetTests(UiTestCase):
                 self.assertEqual(used[0], "a", "o primeiro proxy é o da fonte que o cursor usa primeiro")
                 self.assertEqual(sorted(used), ["a", "b", "c"])
 
+    def test_windows_ahead_wait_for_the_proxy_of_the_source_they_read_and_start_after_it(self):
+        """2.18.0: com o proxy de uma fonte em preparo, só a janela mais perto do cursor sai do original; as adiantadas
+        que leem a mesma fonte esperam o proxy, e saem depois dele."""
+        with ui_workdir() as root:
+            make_source(root / "sources" / "a.mp4", "1920x1080")
+            # 12 s da mesma fonte em trechos de 1 s: três janelas de 5 s (0-5, 5-10, 10-12), todas lendo `a`.
+            plan = {
+                "schema_version": 2, "profile": {"aspect_ratio": "16:9"},
+                "sources": [{"id": "a", "kind": "video", "path": "sources/a.mp4"}],
+                "segments": [{"video": {"source_id": "a", "in_s": index % 2, "out_s": index % 2 + 1, "fit": "preserve"},
+                              "audio": {"mode": "mute", "tracks": []}} for index in range(12)],
+                "cuts": [], "layers": [], "audio_processing": {"normalize_loudness": False},
+            }
+            (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            with patch.object(review_module, "PRELOAD_CURSOR_GRACE_S", 0.0), \
+                    patch.object(ReviewManager, "_audio_key_of", lambda self, snapshot: None), \
+                    gpu_detected(usable=False) as (_, requested):
+                recorded = playback.spawn_ffmpeg  # o de `gpu_detected`, que registra cada comando em `requested`
+
+                def slow_proxy(arguments, **keywords):
+                    """Só o proxy lê a 0,15x do tempo real (2 s de fonte, cerca de 13 s): fica vivo bem depois da janela."""
+                    items = [str(item) for item in arguments]
+                    if "-enc_time_base" in items:
+                        position = items.index("-i")
+                        items[position:position] = ["-readrate", "0.15"]
+                    return recorded(items, **keywords)
+
+                with patch.object(playback, "spawn_ffmpeg", slow_proxy), serving(root, preload=True) as harness:
+                    self.check_windows_wait_for_the_proxy(harness, requested)
+
+    def check_windows_wait_for_the_proxy(self, harness, requested):
+        """Corpo do teste acima, com o servidor de pé: janela do cursor e proxy, espera, e as adiantadas depois dele."""
+        client = harness.client()
+        open_review(harness, client, "1/4", "0")
+        manager = harness.server.review
+        wait_until(lambda: len(proxy_commands(requested)) == 1 and len(window_commands(requested)) >= 1,
+                   message="a pré-carga não abriu a janela do cursor e o proxy")
+        # A janela do cursor termina rápido; com o proxy ainda vivo, nenhuma janela adiantada sai do original.
+        time.sleep(PRELOAD_TICK_S * 6)
+        self.assertTrue(manager._auto_jobs, "o proxy desacelerado ainda está em preparo")
+        self.assertEqual(len(window_commands(requested)), 1, "as janelas adiantadas esperam o proxy da fonte")
+        wait_until(lambda: not manager._auto_jobs, timeout_s=60, message="o proxy não terminou")
+        wait_until(lambda: len(window_commands(requested)) == 3, timeout_s=60,
+                   message="as janelas adiantadas não saíram depois do proxy")
+
 
 # --- Phase 9, passo 8b (P21): o áudio contínuo do episódio, persistido e entregue do disco -------------------------------
 
@@ -5597,14 +5693,34 @@ class PersistedAudioTests(BigSourceTestCase):
             self.assertEqual(manager._audio_jobs, {})
 
     def test_the_audio_is_prepared_right_after_the_first_window_and_before_the_rest_of_the_windows(self):
-        """Prioridade da P21: a janela mais perto do cursor e o áudio ocupam as duas vagas de fundo, e só depois o resto."""
-        with self.preloading() as (root, harness, client, token, session, origin, spawned):
+        """Prioridade da P21: a janela mais perto do cursor e o áudio ocupam as duas vagas de fundo, e só depois o resto.
+
+        A ordem conferida é a das decisões da pré-carga (tomadas sob a trava, numa passada), e não a de nascimento dos
+        FFmpeg: a janela e o áudio sobem em threads e vagas diferentes, e a ordem de spawn entre as duas variava com a
+        carga da máquina sem defeito nenhum (registro de 2026-11-14).
+        """
+        decisions: list[str] = []
+        start_window, schedule_audio = ReviewManager._start_preload_window, ReviewManager._schedule_audio
+
+        def window(manager, lease, item):
+            decisions.append("window")
+            return start_window(manager, lease, item)
+
+        def audio(manager, lease, key):
+            decisions.append("audio")
+            return schedule_audio(manager, lease, key)
+
+        with patch.object(ReviewManager, "_start_preload_window", window), \
+                patch.object(ReviewManager, "_schedule_audio", audio), \
+                self.preloading() as (root, harness, client, token, session, origin, spawned):
             self.ready_audio(root, harness, token)
             wait_until(lambda: len(published_window_entries(root)) == 4, timeout_s=90, message="as janelas não ficaram prontas")
             kinds = ["audio" if "tee" in call else "window" if "-frames:v" in call else "other" for call in spawned]
             self.assertIn("audio", kinds)
-            self.assertLessEqual(kinds.index("audio"), 1, f"o áudio devia vir logo depois da primeira janela: {kinds}")
             self.assertEqual(kinds.count("window"), 4)
+            self.assertIn("audio", decisions)
+            self.assertLessEqual(decisions.index("audio"), 1,
+                                 f"o áudio devia ser decidido logo depois da primeira janela: {decisions}")
 
     def test_the_audio_job_never_takes_more_than_the_two_background_slots_with_the_windows(self):
         with slow_audio("2"), self.preloading() as (root, harness, client, token, session, origin, spawned):
@@ -5979,8 +6095,20 @@ class ReviewGainCacheTests(GainServingCase):
     """D2, D5 e D14: a revisão mede o ganho da full em vagas da sessão, o guarda no cache, o reaproveita e nunca serve áudio sem ele."""
 
     def test_a5_the_gain_is_measured_in_session_slots_before_the_audio_and_the_audio_carries_it(self):
-        """A5: a pré-carga mede o ganho (FFmpeg da sessão) e só depois codifica o áudio persistido, com o mesmo ganho."""
-        with self.serve_plan() as (root, harness, client, token, session, origin, spawned):
+        """A5: a pré-carga mede o ganho (FFmpeg da sessão) e só depois codifica o áudio persistido, com o mesmo ganho.
+
+        O "só depois" é conferido na decisão: quando o áudio persistido é agendado, o ganho final já está publicado. A
+        ordem de nascimento dos FFmpeg, conferida antes, variava sob carga sem defeito (registro de 2026-11-28).
+        """
+        scheduled_with_gain: list[bool] = []
+        schedule_audio = ReviewManager._schedule_audio
+
+        def audio(manager, lease, key):
+            scheduled_with_gain.append(manager._gain_lookup(key) is not None)
+            return schedule_audio(manager, lease, key)
+
+        with patch.object(ReviewManager, "_schedule_audio", audio), \
+                self.serve_plan() as (root, harness, client, token, session, origin, spawned):
             manager = harness.server.review
             key = manager._audio_key_of(manager._leases[token].snapshot)
             path, entry, gain = self.measured_gain(root)
@@ -5991,8 +6119,8 @@ class ReviewGainCacheTests(GainServingCase):
             self.assertEqual(audio_entry["key"], key)
             measuring = measurement_spawns(spawned)
             self.assertGreaterEqual(len(measuring), 2, "a medição tem a passada do AAC e a do ebur128")
-            self.assertLess(spawned.index(measuring[0]), spawned.index(audio_spawns(spawned)[0]),
-                            "o áudio persistido foi codificado antes da medição do ganho")
+            self.assertTrue(scheduled_with_gain, "o áudio persistido não foi agendado pela pré-carga")
+            self.assertTrue(all(scheduled_with_gain), "o áudio persistido foi agendado antes do ganho final")
             # O áudio persistido leva o ganho medido: a sonoridade dele é a que a medição viu (AAC 128k contra 192k).
             from tests.test_loudness import ebur128_metrics
             self.assertAlmostEqual(ebur128_metrics(audio_path)["integrated_lufs"], gain.integrated_lufs, delta=0.6)
@@ -6000,6 +6128,38 @@ class ReviewGainCacheTests(GainServingCase):
             self.assertEqual(manager._gain_jobs, {})
             self.assertEqual(cache_files(root, ".part"), [])
             self.assertEqual(manager.audio_gain(manager._leases[token].snapshot), (True, gain.gain_db))
+
+    def test_a17_concurrent_audio_requests_with_a_cold_cache_never_answer_500_and_a_failure_logs_stage_and_reason(self):
+        """A17: com cache frio e plano que normaliza, pedidos de áudio em rajada (a página insistindo, o cursor buscando) não
+        dão 500: o último fica com o encoder (200) e os substituídos por ele respondem 409; o log registra etapa e motivo."""
+        with self.serve_plan() as (root, harness, client, token, session, origin, spawned):
+            manager = harness.server.review
+            snapshot = manager._leases[token].snapshot
+            wait_until(lambda: manager.audio_gain(snapshot)[0], timeout_s=120, message="o ganho não foi medido")
+            statuses: list[int] = []
+            guard = threading.Lock()
+
+            def ask() -> None:
+                """Um pedido de áudio do cursor em 1,6 s, como o player refaz a cada tentativa."""
+                response = client.get(f"/api/review/audio?lease={token}&t=1.6")
+                with guard:
+                    statuses.append(response.status)
+
+            threads = [threading.Thread(target=ask) for _ in range(9)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+
+            self.assertEqual(len(statuses), 9)
+            self.assertNotIn(500, statuses, statuses)
+            self.assertIn(200, statuses, statuses)
+            self.assertLessEqual(set(statuses), {200, 204, 409})
+            failures = [line for line in harness.logs if line.startswith("ui: áudio da revisão falhou")]
+            for line in failures:
+                self.assertRegex(line, r"etapa=[^=]+ motivo=[^=]+$")
+                self.assertNotIn(token, line)
+                self.assertNotIn(str(root), line)
 
     def test_a6_a_gain_already_in_the_cache_is_reused_by_a_new_server_without_measuring(self):
         """A6: com o ganho no cache da versão, um servidor novo não mede e o áudio do cursor leva o mesmo ganho."""
@@ -6177,6 +6337,31 @@ class ReviewGainCacheTests(GainServingCase):
             # O áudio do stream leva o mesmo ganho que a medição viu (limiter frio no início e AAC 128k explicam a folga).
             self.assertAlmostEqual(ebur128_metrics(root / "stream.mp4")["integrated_lufs"], gain.integrated_lufs, delta=1.0)
 
+    def test_s4_the_measurement_reports_a_progress_that_only_grows_and_disappears_when_it_ends(self):
+        """S4 (2.22.0): enquanto mede, o estado traz `measuring_progress` de 0 a 0,99 que nunca recua; terminada, `None`.
+
+        O andamento vem do `-progress` do FFmpeg só na passada que grava o mix (a primeira), sem mudar o ganho medido.
+        """
+        with self.serve_plan() as (root, harness, client, token, session, origin, spawned):
+            seen: list[float] = []
+
+            def finished() -> bool:
+                status = client.get(f"/api/review/status?lease={token}&frame=0").json["data"]
+                self.assertIn("measuring_progress", status)
+                if status["measuring"] and status["measuring_progress"] is not None:
+                    seen.append(status["measuring_progress"])
+                return status["measuring"] is False and status["measuring_progress"] is None
+
+            wait_until(finished, timeout_s=60, message="a medição não terminou")
+            self.assertEqual(seen, sorted(seen), "o andamento nunca recua")
+            self.assertTrue(all(0 <= value <= 0.99 for value in seen), seen)
+            with_progress = [list(call) for call in spawned if "-progress" in call]
+            self.assertEqual(len(with_progress), 1, "só a passada que grava o mix leva o -progress")
+            self.assertEqual(with_progress[0][with_progress[0].index("-progress") + 1], "pipe:2")
+            reports = [call for call in spawned if any("ebur128" in item for item in call)]
+            self.assertTrue(reports, "a medição rodou passadas com relatório")
+            self.assertTrue(all("-progress" not in call for call in reports), "os relatórios medidos ficam limpos")
+
     def test_a30_a_plan_that_does_not_normalize_has_no_measurement_flag_and_serves_audio_at_once(self):
         """A30 (servidor): sem `normalize_loudness` o estado não diz `measuring`, o áudio sai direto e nada mede."""
         with self.serve_plan(plan=self.big_plan(), preload=False) as (root, harness, client, token, session, origin, spawned):
@@ -6185,6 +6370,149 @@ class ReviewGainCacheTests(GainServingCase):
             self.assertEqual(client.get(f"/api/review/audio?lease={token}&t=3.000000").status, 200)
             self.assertEqual(measurement_spawns(spawned), [])
             self.assertEqual(gain_entries(root), {})
+
+
+class ReviewGainResumeTests(GainServingCase):
+    """Erro B (phase 19, A14 e A15): fechar a página não cancela a medição de sonoridade e a reabertura a retoma das passadas guardadas.
+
+    A estimativa no PCM (`loudness.measure_mix`) acerta o plano de `serve_plan` na primeira passada do AAC; para haver duas
+    passadas do AAC (cada uma com 2 FFmpeg) a estimativa real é deslocada 2 LU para cima (`offset_estimate`), e a malha
+    precisa de uma correção. Para parar entre as duas sem depender de tempo, a segunda chamada de
+    `loudness.measure_encoded_audio` passa por um portão: a medição é a real (chama a original), só a espera ou a falha da
+    segunda passada é injetada.
+    """
+
+    def offset_estimate(self):
+        """Contexto que mede a estimativa de verdade e a devolve 2 LU acima, para a malha do AAC precisar de uma correção."""
+        original = loudness.measure_mix
+
+        def shifted(validation, mix, gain_db, runner=None, *, true_peak=True):
+            """A estimativa real, 2 LU mais alta: o ganho estimado sai 2 dB abaixo do que o alvo pede."""
+            integrated, peak = original(validation, mix, gain_db, runner, true_peak=true_peak)
+            return integrated + 2.0, peak
+
+        return patch.object(loudness, "measure_mix", shifted)
+
+    def gated_measurement(self, *, fail):
+        """`(substituto, evento da 2ª passada, liberação)`: a 2ª chamada espera a liberação (`fail` falso) ou falha com `OSError`."""
+        entered, release, calls = threading.Event(), threading.Event(), []
+        original = loudness.measure_encoded_audio
+
+        def gated(validation, layout, mix, gain_db, runner=None):
+            """Mede de verdade; a partir da 2ª chamada espera ou falha, para a medição parar com a 1ª passada guardada."""
+            calls.append(gain_db)
+            if len(calls) >= 2:
+                entered.set()
+                if fail or not release.wait(60):
+                    raise OSError("passada interrompida pelo teste")
+            return original(validation, layout, mix, gain_db, runner)
+
+        return gated, entered, release
+
+    def saved_passes(self, root):
+        """`(chave, passadas guardadas)` do `.gain` do trabalho: só o parcial é lido (`decode_gain` o recusa)."""
+        (entry,) = gain_entries(root).values()
+        payload = review_module.gain_cache_load(root, entry["key"])
+        self.assertIsNotNone(payload, "o .gain não se prova próprio")
+        self.assertIsNone(loudness.decode_gain(payload), "o parcial foi aceito como ganho final")
+        return entry["key"], loudness.decode_partial(payload)
+
+    def test_a14_closing_the_page_during_the_measurement_does_not_cancel_it(self):
+        """A14: a página fecha com a 1ª passada guardada; a medição segue sem vínculo e o ganho final é publicado.
+
+        Desde a 2.23.0 (UI-04) o áudio ao vivo dessa espera sai com a estimativa (o ganho da 1ª passada do AAC), e o áudio
+        persistido só aceita o final.
+        """
+        gated, entered, release = self.gated_measurement(fail=False)
+        try:
+            with patch.object(loudness, "measure_encoded_audio", gated), self.offset_estimate(), self.serve_plan() as (
+                    root, harness, client, token, session, origin, spawned):
+                manager = harness.server.review
+                snapshot = manager._leases[token].snapshot
+                self.assertTrue(entered.wait(60), "a 2ª passada não começou")
+                key, passes = self.saved_passes(root)
+                self.assertEqual(len(passes), 1)
+                closed = client.request("POST", "/api/review/close", headers=origin, body=json.dumps({"lease": token}).encode())
+                self.assertEqual(closed.status, 200)
+                with manager._lock:
+                    self.assertEqual(manager._leases, {})
+                    self.assertIn(key, manager._gain_jobs, "o fechamento cancelou a medição")
+                (estimate,) = passes
+                self.assertEqual(manager.audio_gain(snapshot), (True, estimate), "o áudio ao vivo sai com a estimativa")
+                self.assertEqual(manager.audio_gain(snapshot, provisional=False), (False, None),
+                                 "o áudio persistido não pode levar a estimativa")
+                release.set()
+                path, entry, gain = self.measured_gain(root)
+                self.assertEqual(gain.measurements, 2)
+                wait_until(lambda: not manager._gain_jobs, timeout_s=60, message="a medição não terminou")
+                self.assertEqual(manager.audio_gain(snapshot), (True, gain.gain_db))
+        finally:
+            release.set()
+
+    def test_ui04_during_the_aac_passes_the_live_audio_carries_the_estimate_and_the_final_replaces_it(self):
+        """UI-04 (2.23.0): com a estimativa pronta e o AAC em curso, o estado diz `gain_provisional` com o ganho dela e o áudio
+        ao vivo sai (200), sem áudio persistido; terminada a medição, o estado traz o ganho final e `gain_provisional` falso.
+        """
+        gated, entered, release = self.gated_measurement(fail=False)
+        try:
+            with patch.object(loudness, "measure_encoded_audio", gated), self.offset_estimate(), self.serve_plan() as (
+                    root, harness, client, token, session, origin, spawned):
+                manager = harness.server.review
+                self.assertTrue(entered.wait(60), "a 2ª passada não começou")
+                key, passes = self.saved_passes(root)
+                (estimate,) = passes
+                status = client.get(f"/api/review/status?lease={token}&frame=0").json["data"]
+                self.assertEqual((status["measuring"], status["gain_provisional"], status["audio_gain_db"]),
+                                 (True, True, estimate))
+                self.assertEqual(client.get(f"/api/review/audio?lease={token}&t=3.000000").status, 200,
+                                 "o áudio ao vivo seguiu mudo com a estimativa pronta")
+                with manager._lock:
+                    self.assertFalse(manager._audio_ready(key), "o áudio persistido foi gravado com a estimativa")
+                release.set()
+                _, _, gain = self.measured_gain(root)
+                wait_until(lambda: not manager._gain_jobs, timeout_s=60, message="a medição não terminou")
+                status = client.get(f"/api/review/status?lease={token}&frame=0").json["data"]
+                self.assertEqual((status["measuring"], status["gain_provisional"], status["audio_gain_db"]),
+                                 (False, False, gain.gain_db))
+                self.assertNotEqual(gain.gain_db, estimate, "o cenário deveria corrigir a estimativa no AAC")
+                with manager._lock:
+                    self.assertNotIn(key, manager._gain_provisional)
+        finally:
+            release.set()
+
+    def test_a15_the_reopened_review_resumes_from_the_saved_passes_and_measures_only_what_is_missing(self):
+        """A15: medição interrompida na 2ª passada; a reabertura mede só ela e chega ao mesmo ganho e ao mesmo total de passadas."""
+        with ui_workdir() as base:
+            self.install(base, processed_plan(self.big_plan()), names=("big.mp4",))
+            with self.offset_estimate(), self.serve_plan(root=base) as (_, harness, client, token, session, origin, spawned):
+                _, _, baseline = self.measured_gain(base)
+                wait_until(lambda: not harness.server.review._gain_jobs, timeout_s=60, message="a medição não terminou")
+                baseline_spawns = len(measurement_spawns(spawned))
+        # Mix gravado uma vez, ao menos uma estimativa no PCM e 2 passadas do AAC com 2 FFmpeg cada.
+        self.assertEqual(baseline.measurements, 2)
+        self.assertGreaterEqual(baseline_spawns, 1 + 1 + 4)
+
+        with ui_workdir() as root:
+            self.install(root, processed_plan(self.big_plan()), names=("big.mp4",))
+            gated, entered, _ = self.gated_measurement(fail=True)
+            with patch.object(loudness, "measure_encoded_audio", gated), self.offset_estimate(),                     self.serve_plan(root=root) as (_, harness, client, token, session, origin, spawned):
+                self.assertTrue(entered.wait(60), "a 2ª passada não começou")
+                wait_until(lambda: not harness.server.review._gain_jobs, timeout_s=60, message="a medição não parou")
+            key, passes = self.saved_passes(root)
+            self.assertEqual(len(passes), 1)
+            with self.serve_plan(root=root, preload=False) as (_, harness, client, token, session, origin, spawned):
+                manager = harness.server.review
+                self.assertEqual(manager.audio_gain(manager._leases[token].snapshot), (False, None))
+                self.assertEqual(measurement_spawns(spawned), [], "sem pré-carga nada deveria medir")
+            with self.offset_estimate(), self.serve_plan(root=root) as (_, harness, client, token, session, origin, spawned):
+                path, entry, gain = self.measured_gain(root)
+                wait_until(lambda: not harness.server.review._gain_jobs, timeout_s=60, message="a medição não terminou")
+                self.assertEqual(entry["key"], key)
+                self.assertEqual((gain.gain_db, gain.measurements), (baseline.gain_db, baseline.measurements))
+                # A retomada parte da passada guardada: grava o mix de novo e mede só a 2ª passada do AAC, sem estimativa.
+                self.assertEqual(len(measurement_spawns(spawned)), 1 + 2, "a passada guardada ou a estimativa foi refeita")
+                manager = harness.server.review
+                self.assertEqual(manager.audio_gain(manager._leases[token].snapshot), (True, gain.gain_db))
 
 
 class ReviewPreloadOrderTests(GainServingCase):
@@ -6211,3 +6539,29 @@ class ReviewPreloadOrderTests(GainServingCase):
         self.assertLess(order.index("gain"), order.index("audio"))
         if "window" in order:
             self.assertLess(order.index("gain"), order.index("window"))
+
+
+class CleanupRmdirSettleTests(unittest.TestCase):
+    """`_rmdir_settling`: o `rmdir` final da limpeza repete só a falha de pasta não vazia, por meio segundo (2026-11-29)."""
+
+    def test_a_not_empty_folder_that_settles_is_removed_and_a_stranger_file_still_fails(self):
+        import errno as errno_module
+
+        not_empty = OSError(errno_module.ENOTEMPTY, "A pasta não está vazia")
+        with patch.object(review_module.os, "rmdir", side_effect=[not_empty, not_empty, None]) as rmdir, \
+                patch.object(review_module.time, "sleep") as sleep:
+            review_module._rmdir_settling(Path("pasta"))
+        self.assertEqual(rmdir.call_count, 3, "a exclusão pendente assentou e a pasta saiu")
+        self.assertEqual(sleep.call_count, 2)
+
+        with patch.object(review_module.os, "rmdir", side_effect=not_empty) as rmdir, \
+                patch.object(review_module.time, "sleep"):
+            with self.assertRaises(OSError):
+                review_module._rmdir_settling(Path("pasta"))
+        self.assertEqual(rmdir.call_count, review_module.RMDIR_SETTLE_ATTEMPTS, "arquivo alheio esgota as tentativas")
+
+        with patch.object(review_module.os, "rmdir", side_effect=PermissionError(errno_module.EACCES, "negado")) as rmdir, \
+                patch.object(review_module.time, "sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                review_module._rmdir_settling(Path("pasta"))
+        self.assertEqual((rmdir.call_count, sleep.call_count), (1, 0), "outra falha propaga na hora")

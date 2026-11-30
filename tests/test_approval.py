@@ -19,12 +19,14 @@ from uuid import uuid4
 from editor.contracts import CliError, EXIT_CODES
 from editor.integrity import approval as approval_module
 from editor.integrity.approval import (
+    approve_workdir,
     approve_workdir_if_unchanged,
     sources_fingerprint,
     verify_approval,
 )
 from editor.plan.canonical import canonical_sha256
 from editor.plan.validation import load_validated_plan
+from editor.render.full import render_full
 from tests.support import remove_tree, require_fixtures, require_tools
 
 
@@ -110,6 +112,35 @@ def configure_layered_workflow(workdir: Path) -> None:
     (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
 
 
+def remove_layers(workdir: Path) -> None:
+    """Tira as camadas do plano copiado do fixture: sem texto, o plano não resolve fonte tipográfica nem exige cor."""
+
+    document = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+    document["layers"] = []
+    (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+
+
+def write_legacy_approval(workdir: Path) -> dict:
+    """Grava o `approval.json` v2 do jeito que a 2.13.0 o gravava (quatro campos, sem vínculos) e o devolve.
+
+    Montado aqui, campo a campo e com a serialização compacta e ordenada da 2.13.0, sem passar por `_approve` nem por
+    `_required_version`. Só os hashes das fontes vêm de `_hash_sources`, que a phase 21 não alterou. Serve para provar como a
+    versão nova trata um registro antigo (A11 e A12).
+    """
+
+    _, validation = load_validated_plan(workdir)
+    record = {
+        "approved_at": "2026-11-08T12:00:00Z",
+        "plan_sha256": validation["plan_sha256"],
+        "schema_version": 2,
+        "sources": approval_module._hash_sources(validation),
+    }
+    (workdir / "approval.json").write_text(
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+    )
+    return record
+
+
 def render_preview(workdir: Path) -> None:
     """Gera a preview opcional, para provar que ela existe ao lado da aprovação sem afetá-la."""
 
@@ -136,10 +167,14 @@ class ApprovalTests(unittest.TestCase):
         require_fixtures(WORKFLOW_PLAN, WORKFLOW_SOURCES)
 
     def test_real_cli_publishes_ordered_hash_approval_without_preview(self) -> None:
-        """Confirma o registro v2 (sem preview), hashes semânticos, fontes ordenadas e publicação atômica."""
+        """Confirma o registro v2 (sem preview), hashes semânticos, fontes ordenadas e publicação atômica.
+
+        O plano não tem texto nem cor ativa (A12): o registro é o da 2.13.0, de quatro campos.
+        """
 
         with workspace_tempdir() as workdir:
             copy_workflow(workdir)
+            remove_layers(workdir)
             self.assertFalse((workdir / "preview.mp4").exists())
             result = run_module(
                 "approve",
@@ -285,18 +320,232 @@ class ApprovalTests(unittest.TestCase):
             )["plan_sha256"]
             self.assertNotEqual(semantic_hash, first_hash)
 
-    def test_versioned_fixture_approval_is_a_current_v2_record(self) -> None:
-        """Mantém o `approval.json` versionado do cenário do MVP no contrato v2, aceito pela verificação."""
+    def test_a14_changing_an_audio_track_changes_plan_hash_and_stales_the_full(self) -> None:
+        """A14: com plano aprovado, mudar uma trilha de `audio_tracks` muda `plan_sha256` e a full recusa com `APPROVAL_STALE`."""
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            document = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+            document["audio_tracks"] = [
+                {"source_id": "music-01", "role": "music", "start_s": 0, "end_s": 1, "gain_db": -6}
+            ]
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            base = ("--workdir", str(workdir.resolve()), "--json")
+
+            approved = run_module("approve", *base)
+            self.assertEqual(approved.returncode, 0, approved.stderr)
+            approved_hash = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))["plan_sha256"]
+
+            document["audio_tracks"][0]["gain_db"] = -9
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            validated = run_module("plan", "validate", *base)
+            self.assertEqual(validated.returncode, 0, validated.stderr)
+            self.assertNotEqual(json.loads(validated.stdout)["data"]["plan_sha256"], approved_hash)
+
+            full = run_module("render", "full", *base)
+            self.assertNotEqual(full.returncode, 0)
+            self.assertEqual(json.loads(full.stdout)["error"]["code"], "APPROVAL_STALE")
+            self.assertFalse((workdir / "full.mp4").exists())
+
+    def test_a12_changing_a_ducking_field_changes_plan_hash_and_stales_the_full(self) -> None:
+        """A12: com plano aprovado, mudar um campo do `ducking` muda `plan_sha256` e a full recusa com `APPROVAL_STALE`.
+
+        A barreira de aprovação vem antes da checagem de análise do ducking: a full recusa com `APPROVAL_STALE` mesmo sem
+        `analysis/audio/`, e nada é gravado.
+        """
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            document = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+            document["audio_tracks"] = [
+                {"source_id": "music-01", "role": "music", "start_s": 0, "end_s": 1, "gain_db": -6}
+            ]
+            document["audio_processing"] = {"ducking": {"reduction_db": -12}}
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            base = ("--workdir", str(workdir.resolve()), "--json")
+
+            approved = run_module("approve", *base)
+            self.assertEqual(approved.returncode, 0, approved.stderr)
+            approved_hash = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))["plan_sha256"]
+
+            document["audio_processing"]["ducking"]["reduction_db"] = -18
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            validated = run_module("plan", "validate", *base)
+            self.assertEqual(validated.returncode, 0, validated.stderr)
+            self.assertNotEqual(json.loads(validated.stdout)["data"]["plan_sha256"], approved_hash)
+
+            full = run_module("render", "full", *base)
+            self.assertNotEqual(full.returncode, 0)
+            self.assertEqual(json.loads(full.stdout)["error"]["code"], "APPROVAL_STALE")
+            self.assertFalse((workdir / "full.mp4").exists())
+
+    def test_a9_changing_a_cut_crossfade_changes_plan_hash_and_stales_the_full(self) -> None:
+        """A9: com plano aprovado, mudar `crossfade` de um corte muda `plan_sha256` e a full recusa com `APPROVAL_STALE`."""
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            document = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+            # Corte J de 0,1 s com a faixa do segmento 2 recuada em 0,1 s, para cobrir a janela estendida (como test_full_render).
+            document["cuts"] = [{"after_segment": 1, "type": "j", "duration_s": 0.1}]
+            document["segments"][1]["audio"]["tracks"][0]["in_s"] = 0.55
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            base = ("--workdir", str(workdir.resolve()), "--json")
+
+            approved = run_module("approve", *base)
+            self.assertEqual(approved.returncode, 0, approved.stderr)
+            approved_hash = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))["plan_sha256"]
+
+            document["cuts"][0]["crossfade"] = True
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            validated = run_module("plan", "validate", *base)
+            self.assertEqual(validated.returncode, 0, validated.stderr)
+            self.assertNotEqual(json.loads(validated.stdout)["data"]["plan_sha256"], approved_hash)
+
+            full = run_module("render", "full", *base)
+            self.assertNotEqual(full.returncode, 0)
+            self.assertEqual(json.loads(full.stdout)["error"]["code"], "APPROVAL_STALE")
+            self.assertFalse((workdir / "full.mp4").exists())
+
+    def test_a11_versioned_v2_record_of_a_text_plan_is_stale_once_and_reapproval_binds_the_fonts(self) -> None:
+        """A11: o `approval.json` v2 versionado (plano com texto, gravado na 2.13.0) vira `APPROVAL_STALE` uma vez.
+
+        Depois de reaprovar, o registro é v3 com as fontes tipográficas e a verificação passa.
+        """
 
         with workspace_tempdir() as workdir:
             copy_workflow(workdir)
             shutil.copy2(WORKFLOW_DIR / "approval.json", workdir / "approval.json")
+            recorded = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
+            self.assertEqual(recorded["schema_version"], 2)
+            self.assertNotIn("preview_sha256", recorded)
             _, validation = load_validated_plan(workdir)
 
-            approval = verify_approval(workdir, validation)
+            with self.assertRaises(CliError) as raised:
+                verify_approval(workdir, validation)
+            self.assertEqual(raised.exception.code, "APPROVAL_STALE")
 
-            self.assertEqual(approval["schema_version"], 2)
-            self.assertNotIn("preview_sha256", approval)
+            approve_workdir(workdir)
+            renewed = verify_approval(workdir, validation)
+            self.assertEqual(renewed["schema_version"], 3)
+            self.assertEqual([item["name"] for item in renewed["fonts"]], ["Arial"])
+            self.assertEqual(renewed["luts"], [])
+
+
+class BindingApprovalTests(unittest.TestCase):
+    """A9 a A12: a aprovação vincula `.cube` e fonte tipográfica, e só os planos que os têm mudam de registro."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_tools("ffmpeg", "ffprobe")
+        require_fixtures(WORKFLOW_PLAN, WORKFLOW_SOURCES)
+
+    @staticmethod
+    def write_cube(path: Path, value: float = 0.5) -> None:
+        """`.cube` 2x2x2 que devolve `value` nos três canais (conteúdo trocável entre aprovação e full)."""
+
+        path.write_text("LUT_3D_SIZE 2\n" + "\n".join([f"{value} {value} {value}"] * 8) + "\n", encoding="ascii")
+
+    def refused_full(self, workdir: Path) -> None:
+        with self.assertRaises(CliError) as raised:
+            render_full(workdir)
+        self.assertEqual(raised.exception.code, "APPROVAL_STALE")
+        self.assertFalse((workdir / "full.mp4").exists())
+
+    def test_a9_changed_cube_content_makes_the_approval_stale_until_reapproved(self) -> None:
+        """A9: trocar o conteúdo do `.cube` aprovado dá `APPROVAL_STALE` sem gravar a full; reaprovar libera."""
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            remove_layers(workdir)
+            document = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+            document["sources"][0]["input_lut"] = "luts/conv.cube"
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            (workdir / "luts").mkdir()
+            self.write_cube(workdir / "luts" / "conv.cube")
+
+            approved = approve_workdir(workdir)
+            record = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["schema_version"], 3)
+            self.assertEqual([item["path"] for item in record["luts"]], ["luts/conv.cube"])
+            self.assertEqual(record["fonts"], [])
+            self.assertEqual(approved["luts"], record["luts"])
+
+            self.write_cube(workdir / "luts" / "conv.cube", 0.25)
+            self.refused_full(workdir)
+            approve_workdir(workdir)
+            self.assertEqual(render_full(workdir)["plan_sha256"], record["plan_sha256"])
+            self.assertTrue((workdir / "full.mp4").is_file())
+
+    def test_a10_changed_font_file_makes_the_approval_stale(self) -> None:
+        """A10: trocar o arquivo da fonte tipográfica resolvida dá `APPROVAL_STALE` sem gravar a full.
+
+        A fonte é um arquivo de teste (a Arial do Windows muda de hash entre máquinas) e o registro guarda o nome, não o caminho.
+        """
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            font = workdir / "fonte-de-teste.ttf"
+            font.write_bytes(b"fonte de teste, versao 1")
+            with patch("editor.plan.validation._resolve_font_file", return_value=font):
+                approve_workdir(workdir)
+                record = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    record["fonts"], [{"name": "Arial", "sha256": hashlib.sha256(font.read_bytes()).hexdigest()}]
+                )
+                self.assertNotIn(str(font), json.dumps(record))
+                font.write_bytes(b"fonte de teste, versao 2")
+                self.refused_full(workdir)
+
+    def test_a11_text_plan_and_yuvj_plan_recorded_in_2_13_0_are_stale_once(self) -> None:
+        """A11: registro v2 de plano com texto e de plano com fonte H.264 `yuvj420p` dá `APPROVAL_STALE` uma vez."""
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            write_legacy_approval(workdir)
+            self.refused_full(workdir)
+            approve_workdir(workdir)
+            self.assertEqual(render_full(workdir)["plan_sha256"], load_validated_plan(workdir)[1]["plan_sha256"])
+        with workspace_tempdir() as workdir:
+            (workdir / "sources").mkdir()
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                 "color=c=gray:s=320x180:r=25:d=1,format=yuvj420p", "-c:v", "libx264", "-pix_fmt", "yuvj420p", "-an",
+                 str(workdir / "sources" / "cheia.mp4")], check=True, capture_output=True)
+            document = {
+                "schema_version": 2, "profile": {"aspect_ratio": "16:9"},
+                "sources": [{"id": "cheia", "kind": "video", "path": "sources/cheia.mp4"}],
+                "segments": [{"video": {"source_id": "cheia", "in_s": 0, "out_s": 0.5, "fit": "preserve"},
+                              "audio": {"mode": "mute", "tracks": []}}],
+                "cuts": [], "layers": [],
+                "audio_processing": {"normalize_loudness": False, "target_lufs": -16,
+                                     "limiter": {"enabled": False, "ceiling_dbfs": -1}, "ducking": False},
+            }
+            (workdir / "plan.json").write_text(json.dumps(document), encoding="utf-8")
+            write_legacy_approval(workdir)
+            self.refused_full(workdir)
+            approve_workdir(workdir)
+            record = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
+            self.assertEqual((record["schema_version"], record["fonts"], record["luts"]), (3, [], []))
+            render_full(workdir)
+            self.assertTrue((workdir / "full.mp4").is_file())
+
+    def test_a12_plan_without_text_lut_look_or_full_range_keeps_the_2_13_0_record(self) -> None:
+        """A12: o registro v2 de 2.13.0 de plano sem texto nem cor segue válido, e o registro novo tem os mesmos bytes (fora o `approved_at`)."""
+
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            remove_layers(workdir)
+            legacy = write_legacy_approval(workdir)
+            before = (workdir / "approval.json").read_bytes()
+            self.assertEqual(render_full(workdir)["plan_sha256"], legacy["plan_sha256"])
+            self.assertEqual((workdir / "approval.json").read_bytes(), before)
+            (workdir / "approval.json").unlink()
+            approve_workdir(workdir)
+            renewed_text = (workdir / "approval.json").read_text(encoding="utf-8")
+            renewed = json.loads(renewed_text)
+            self.assertEqual(set(renewed), {"schema_version", "approved_at", "plan_sha256", "sources"})
+            # Byte a byte: trocado só o instante, o arquivo novo é o que a 2.13.0 gravaria.
+            self.assertEqual(renewed_text.replace(renewed["approved_at"], legacy["approved_at"]).encode("utf-8"), before)
 
 
 def load_state(workdir: Path) -> tuple[str, str]:
@@ -364,7 +613,7 @@ class ConditionedApprovalTests(unittest.TestCase):
             self.assertNotIn(load_state(workdir)[1], {fingerprint, touched})
 
     def test_matching_state_publishes_the_same_v2_record_as_the_cli(self) -> None:
-        """Com plano e impressão iguais aos do carregamento, grava o registro v2 que o `approve` gravaria."""
+        """Com plano e impressão iguais aos do carregamento, grava o registro que o `approve` gravaria (v3: o plano tem texto)."""
 
         with workspace_tempdir() as workdir:
             copy_workflow(workdir)
@@ -376,10 +625,11 @@ class ConditionedApprovalTests(unittest.TestCase):
             cli_approval = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
 
             self.assertEqual(cli.returncode, 0, cli.stderr)
-            self.assertEqual(approval["schema_version"], 2)
+            self.assertEqual(approval["schema_version"], 3)
             self.assertEqual(approval["plan_sha256"], state[0])
             self.assertEqual(result["plan_sha256"], state[0])
             self.assertEqual(result["sources"], approval["sources"])
+            self.assertEqual((result["fonts"], result["luts"]), (approval["fonts"], approval["luts"]))
             self.assertEqual(
                 {key: value for key, value in approval.items() if key != "approved_at"},
                 {key: value for key, value in cli_approval.items() if key != "approved_at"},

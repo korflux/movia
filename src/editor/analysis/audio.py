@@ -53,14 +53,20 @@ def _metric_value(raw_value: str) -> float:
     return round(float(raw_value), 6)
 
 
-def _parse_ebur128_report(report: str) -> dict[str, float]:
-    """Extrai loudness integrado e pico verdadeiro do relatório do filtro ebur128."""
+def _parse_ebur128_report(report: str, *, true_peak: bool = True) -> dict[str, float]:
+    """Extrai loudness integrado e pico verdadeiro do relatório do filtro ebur128.
+
+    `true_peak=False` lê só a sonoridade integrada, para o relatório de um `ebur128` sem `peak=true` (a estimativa da
+    medição de sonoridade com limiter, `render/loudness.py`); o dicionário então não traz `true_peak_dbfs`.
+    """
 
     integrated_match = re.search(
         rf"Integrated loudness:.*?I:\s*{_METRIC_PATTERN}\s*LUFS",
         report,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    if not true_peak and integrated_match:
+        return {"integrated_lufs": _metric_value(integrated_match.group(1))}
     true_peak_match = re.search(
         rf"True peak:.*?Peak:\s*{_METRIC_PATTERN}\s*dBFS",
         report,

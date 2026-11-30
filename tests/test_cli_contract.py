@@ -114,7 +114,7 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(payload["ok"], True)
         self.assertEqual(payload["schema_version"], 1)
         self.assertEqual(payload["command"], "version")
-        self.assertEqual(payload["data"]["version"], "2.8.0")
+        self.assertEqual(payload["data"]["version"], "2.24.0")
 
     def test_json_error_envelope_has_no_traceback(self) -> None:
         """Confirma que chamada inválida retorna somente erro JSON seguro no stdout."""
@@ -300,17 +300,20 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
 
     def test_plan_option_is_listed_only_where_the_plan_is_read_or_written(self) -> None:
-        """`--plan` aparece em validate, approve, preview, full e proxy build (e nos atalhos), e em nenhum outro comando."""
+        """`--plan` aparece em validate, approve, preview, full, render captions, proxy build e extract frames (só com `--timeline`), e nos atalhos, e em nenhum outro comando."""
 
         with_plan = (
             ("plan", "validate"),
             ("approve",),
             ("render", "preview"),
             ("render", "full"),
+            ("render", "captions"),
             ("proxy", "build"),
+            ("extract", "frames"),  # 2.15.0: só com `--timeline`, que lê o plano (ARGUMENT_INVALID com `--input`)
             ("validate",),
             ("preview",),
             ("full",),
+            ("frames",),
         )
         without_plan = (
             ("init",),
@@ -319,7 +322,7 @@ class CliContractTests(unittest.TestCase):
             ("ui", "stop"),
             ("ui", "clean"),
             ("analyze", "audio"),
-            ("extract", "frames"),
+            ("source", "normalize"),  # 2.16.0: escreve em sources/derived/ da raiz, sem ler plano
         )
         for command in with_plan:
             with self.subTest(command=command):

@@ -1,17 +1,20 @@
-"""Prova E2E da Phase 15 (A27 e A28): a revisão serve o vídeo na hora, fica muda e avisa durante a medição do ganho, e o áudio entra depois.
+"""Prova E2E da Phase 15 (A27 e A28) e da UI-04 (2.23.0): a revisão serve o vídeo na hora, avisa durante a medição do ganho,
+fica muda até a estimativa, toca com ela enquanto o AAC confirma e segue tocando com o ganho final.
 
 Jornada pelos pontos de entrada reais: `init`, `ui start` num trabalho próprio com `--workdir` absoluto, a página real
 aberta no Chrome (`tests/e2e/loudness_probe.mjs`, CDP) e `ui stop` do mesmo trabalho sem processo órfão. O plano
 normaliza a sonoridade (alvo -14 LUFS, limiter -1 dBFS) sobre uma fonte sintética de 20 minutos, longa o bastante para a
 medição durar mais que o primeiro estado da pré-carga e o aviso aparecer. A expectativa é de tela e de som:
 
-- A27: enquanto o servidor mede, o aviso "Medindo sonoridade" está visível (com `role="status"` e `aria-live`), o cursor
-  vai para o ponto clicado e o `<video>` mostra o quadro dele, e nenhum áudio é decodificado (`webkitAudioDecodedByteCount`
-  em zero), mesmo com o play acionado;
-- A28: quando a medição termina o aviso some, o áudio passa a ser decodificado com o play ainda ligado e a mesma página (o
+- A27: enquanto o servidor mede e antes da estimativa, o aviso "Medindo sonoridade" está visível (com `role="status"` e
+  `aria-live`) e nenhum áudio é decodificado (`webkitAudioDecodedByteCount` em zero); o cursor vai para o ponto clicado e o
+  `<video>` mostra o quadro dele sem esperar a medição;
+- UI-04: com a estimativa pronta o aviso passa a "Confirmando sonoridade" e o áudio é decodificado com o play ligado, ainda
+  durante a medição;
+- A28: quando a medição termina o aviso some, o áudio segue decodificado com o play ainda ligado e a mesma página (o
   marcador em `window` sobrevive: nada recarregou).
 
-As capturas (`a27-medindo-sonoridade.png` e `a28-audio-liberado.png`) ficam numa pasta de evidência temporária cujo caminho
+As capturas (`a27-medindo-sonoridade.png`, `a27-audio-estimado.png` e `a28-audio-liberado.png`) ficam numa pasta de evidência temporária cujo caminho
 a prova imprime; o console da página termina sem erro nem aviso.
 """
 
@@ -86,7 +89,7 @@ class Phase15LoudnessFlowTests(unittest.TestCase):
 
         run_cli("ui", "stop", "--workdir", str(workdir), "--json")
 
-    def test_a27_a28_the_review_warns_and_stays_muted_while_measuring_then_the_audio_enters_without_reloading(self) -> None:
+    def test_a27_a28_the_review_is_muted_until_the_estimate_plays_it_while_measuring_and_never_reloads(self) -> None:
         require_tools("node", "ffmpeg", "ffprobe")
         with workspace_tempdir("phase-15") as workdir:
             started_pids: list[int] = []
@@ -126,19 +129,25 @@ class Phase15LoudnessFlowTests(unittest.TestCase):
         self.assertTrue(probe["ok"], probe.get("error"))
         print(f"\nEvidência da phase 15 (A27 e A28): {evidence}")
 
-        measuring, released = probe["measuring"], probe["released"]
-        # A27: aviso legível e anunciável, vídeo na hora, nenhum áudio decodificado, mesmo tocando.
+        measuring, estimated, released = probe["measuring"], probe["estimated"], probe["released"]
+        # A27: aviso legível e anunciável e nenhum áudio decodificado antes da estimativa; vídeo na hora durante a medição.
         self.assertTrue(measuring["atStart"]["noticeVisible"])
         self.assertIn("Medindo sonoridade", measuring["atStart"]["noticeText"])
+        self.assertEqual(measuring["atStart"]["audioDecodedBytes"], 0)
         self.assertEqual(measuring["atStart"]["noticeRole"], "status")
         self.assertEqual(measuring["atStart"]["noticeLive"], "polite")
         self.assertGreater(measuring["movedAt"], 1)
         self.assertGreaterEqual(measuring["whileMeasuring"]["readyState"], 2)
         self.assertGreater(measuring["whileMeasuring"]["videoWidth"], 0)
         self.assertTrue(measuring["whileMeasuring"]["noticeVisible"], "a medição acabou antes de o cursor andar")
-        self.assertEqual(measuring["whileMeasuring"]["audioDecodedBytes"], 0)
-        self.assertEqual(measuring["playingMuted"]["audioDecodedBytes"], 0)
         self.assertTrue((evidence / "a27-medindo-sonoridade.png").is_file())
+        # UI-04: com a estimativa, o aviso de confirmação segue visível e o áudio já toca, na mesma página.
+        self.assertTrue(estimated["noticeVisible"], "a medição acabou antes de o áudio estimado ser observado")
+        self.assertIn("Confirmando sonoridade", estimated["noticeText"])
+        self.assertGreater(estimated["audioDecodedBytes"], 0)
+        self.assertFalse(estimated["paused"])
+        self.assertEqual(estimated["marker"], "movia-loudness-probe", "a página foi recarregada")
+        self.assertTrue((evidence / "a27-audio-estimado.png").is_file())
         # A28: aviso sumiu, áudio decodificado, play ligado e a mesma página.
         self.assertFalse(released["noticeVisible"])
         self.assertGreater(released["audioDecodedBytes"], 0)

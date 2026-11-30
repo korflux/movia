@@ -34,6 +34,7 @@ from fractions import Fraction
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import unittest
@@ -46,6 +47,7 @@ from editor.integrity.approval import approve_workdir
 from editor.plan import schema as plan_schema
 from editor.plan.canonical import canonical_sha256
 from editor.plan.validation import load_validated_plan, validate_plan
+from editor.render import glyphs
 from editor.render.ffmpeg_graph import SHADOW_SIGMA_PER_BLUR_PX, _scaled_style_pixels, build_ffmpeg_graph
 from editor.render.full import render_full
 from editor.render.preview import render_preview
@@ -57,7 +59,7 @@ from tests.test_preview_render import (
     with_full_width,
     workspace_tempdir,
 )
-from tests.support import remove_tree, require_fixtures, require_tools
+from tests.support import remove_tree, require_fixtures, require_tools, without_position_retiming
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -352,8 +354,10 @@ class TextStyleGraphTests(unittest.TestCase):
 
         full, _ = self.graph()
 
+        # Sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`).
         self.assertEqual(
-            hashlib.sha256(full.encode("utf-8")).hexdigest(), GOLDEN_WORKFLOW_FULL_TEXT_GRAPH_SHA256_1280
+            hashlib.sha256(without_position_retiming(full).encode("utf-8")).hexdigest(),
+            GOLDEN_WORKFLOW_FULL_TEXT_GRAPH_SHA256_1280,
         )
         self.assertNotIn("borderw", full)
         self.assertNotIn("gblur", full)
@@ -392,7 +396,9 @@ class TextStyleGraphTests(unittest.TestCase):
         # sigma = blur / 2 e o alfa multiplicado pela opacidade uma única vez, depois do desfoque.
         self.assertTrue(shadow_surface.startswith("color=c=#112233@0:"), shadow_surface)
         self.assertIn("fontcolor=#112233:text=", shadow_surface)
-        self.assertIn("x=w-text_w+20:y=0-8", shadow_surface)
+        # O texto recua da borda da caixa pelo alcance dos efeitos (`_text_effects_reach`): deslocamento 20 mais
+        # 3 sigmas do desfoque (3 x 5 = 15) = 35; a sombra soma o deslocamento dela a essa posição.
+        self.assertIn("x=w-text_w-35+20:y=35-8", shadow_surface)
         self.assertIn(f"gblur=sigma={10 * SHADOW_SIGMA_PER_BLUR_PX:g}", shadow_surface)
         self.assertEqual(SHADOW_SIGMA_PER_BLUR_PX, 0.5)
         self.assertTrue(shadow_surface.endswith("colorchannelmixer=aa=0.4[textshadow0]"), shadow_surface)
@@ -401,10 +407,10 @@ class TextStyleGraphTests(unittest.TestCase):
         # `gblur`, o passo caro, roda uma única vez em vez de a cada quadro.
         self.assertIn(":r=25,trim=end_frame=1,format=rgba,drawtext=", shadow_surface)
         self.assertEqual(shadow_surface.count("trim="), 1)
-        # Texto nítido: posição sem deslocamento e na cor do plano.
+        # Texto nítido: posição recuada, sem o deslocamento da sombra, e na cor do plano.
         self.assertTrue(face_surface.startswith("color=c=black@0:"), face_surface)
         self.assertIn("fontcolor=#FFFFFF:text=", face_surface)
-        self.assertTrue(face_surface.endswith("x=w-text_w:y=0[textface0]"), face_surface)
+        self.assertTrue(face_surface.endswith("x=w-text_w-35:y=35[textface0]"), face_surface)
         # Composição: sombra atrás (primeira entrada), texto na frente, e o rótulo de saída é o de sempre.
         # O quadro composto é repetido só no intervalo visível, a partir do quadro da grade de 25 fps
         # que contém o início da camada (0,5 s no fixture).
@@ -435,11 +441,13 @@ class TextStyleGraphTests(unittest.TestCase):
         }
         full, preview = self.graph(**style)
 
-        # Full: valores declarados. Preview: 20 x 704 / 1280 = 11 em todos (sinal preservado).
-        self.assertIn("x=w-text_w+20:y=0-20", full)
+        # Full: valores declarados. Preview: 20 x 704 / 1280 = 11 em todos (sinal preservado). O recuo da borda é o
+        # alcance dos efeitos na mesma escala: contorno + deslocamento + 3 sigmas = 20 + 20 + 30 = 70 na full e
+        # 11 + 11 + ceil(3 x 5,5) = 39 na preview.
+        self.assertIn("x=w-text_w-70+20:y=70-20", full)
         self.assertIn(f"gblur=sigma={20 * SHADOW_SIGMA_PER_BLUR_PX:g},", full)
         self.assertIn("borderw=20", full)
-        self.assertIn("x=w-text_w+11:y=0-11", preview)
+        self.assertIn("x=w-text_w-39+11:y=39-11", preview)
         self.assertIn(f"gblur=sigma={11 * SHADOW_SIGMA_PER_BLUR_PX:g},", preview)
         self.assertIn("borderw=11", preview)
         self.assertNotIn("borderw=20", preview)
@@ -1090,6 +1098,343 @@ class TextHoldEndTests(unittest.TestCase):
         """A1 (preservação): a 25 fps, onde a saída está na grade da superfície, o resultado é o mesmo de antes."""
 
         self.assert_text_ends_on_the_last_frame_before_end("fps-25", "25")
+
+
+# --- 4. Caixa de fundo (`box`, phase 20) ------------------------------------------------------------
+
+
+def workflow_graphs(**layer_fields: Any) -> tuple[str, str, dict[str, Any]]:
+    """Grafos da full (1280x720) e da preview (704x396) do plano do workflow com `layer_fields` na camada de texto.
+
+    Devolve também a validação interna, de onde saem `plan_sha256` e o estilo normalizado.
+    """
+
+    with workspace_tempdir() as workdir:
+        copy_workflow(workdir)
+        plan = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+        plan["layers"][0].update(layer_fields)
+        (workdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        document, validation = load_validated_plan(workdir)
+        full = build_ffmpeg_graph(document, with_full_width(validation, 1_280), canvas_width=1_280, canvas_height=720)
+        preview = build_ffmpeg_graph(document, with_full_width(validation, 1_280), canvas_width=704, canvas_height=396)
+    return full.filter_complex, preview.filter_complex, validation
+
+
+def drawtext_texts(graph: str) -> list[str]:
+    """Textos (já escapados) dos `drawtext` do grafo, na ordem em que aparecem."""
+
+    return re.findall(r"text='((?:[^'\\]|\\.)*)'", graph)
+
+
+class TextBoxGraphTests(unittest.TestCase):
+    """A7, A8 (ordem) e A11 no grafo: escala da folga, mesma quebra na preview e grafo da 2.12.0 sem `box`."""
+
+    LONG_TEXT = "um dois tres quatro cinco seis sete oito nove dez onze doze treze quatorze"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Exige FFprobe local (o plano do fixture é validado de verdade) e o fixture do workflow."""
+
+        require_tools("ffprobe")
+        require_fixtures(WORKFLOW_PLAN)
+
+    def test_a11_without_box_the_graph_and_the_plan_hash_are_the_recorded_ones(self) -> None:
+        """A11: sem `box` o grafo da full é o gravado da 2.12.0 (hash) e o `plan_sha256` é o do documento."""
+
+        full, preview, validation = workflow_graphs()
+
+        # Sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`).
+        self.assertEqual(hashlib.sha256(without_position_retiming(full).encode("utf-8")).hexdigest(),
+                         GOLDEN_WORKFLOW_FULL_TEXT_GRAPH_SHA256_1280)
+        for forbidden in ("boxborderw", "textbox", "box=1"):
+            self.assertNotIn(forbidden, full)
+            self.assertNotIn(forbidden, preview)
+        self.assertEqual(validation["_text_styles"], {})
+        with workspace_tempdir() as workdir:
+            copy_workflow(workdir)
+            document = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(validation["plan_sha256"], canonical_sha256(document))
+
+    def test_box_is_its_own_surface_drawn_with_the_drawtext_box_and_the_opacity_in_the_alpha(self) -> None:
+        """A caixa é uma superfície opaca da cor dela (`box=1`, `boxborderw` = folga), com o alfa da opacidade no fim."""
+
+        full, _, _ = workflow_graphs(box={"color": "#112233", "opacity": 0.4, "padding_px": 24}, align="left")
+
+        box_surface = next(part for part in full.split(";") if part.endswith("[textbox0]"))
+        self.assertTrue(box_surface.startswith("color=c=#112233@0:"), box_surface)
+        self.assertIn("fontcolor=#112233:", box_surface)
+        self.assertIn("box=1:boxcolor=#112233:boxborderw=24", box_surface)
+        self.assertIn("x=24:y=24", box_surface)  # o texto entra deslocado pela folga
+        self.assertTrue(box_surface.endswith("colorchannelmixer=aa=0.4[textbox0]"), box_surface)
+        self.assertEqual(box_surface.count("trim="), 1)  # um quadro só, como o texto e a sombra
+        self.assertNotIn("@0.4", box_surface)  # `boxcolor=cor@alfa` não compõe certo (tests/test_text_box_probe.py)
+
+    def test_opacity_one_has_no_alpha_mixer_and_zero_keeps_a_transparent_box(self) -> None:
+        """Opacidade 1 não acrescenta filtro à caixa; opacidade 0 entra como `aa=0`."""
+
+        opaque, _, _ = workflow_graphs(box={})
+        clear, _, _ = workflow_graphs(box={"opacity": 0})
+
+        self.assertTrue(next(p for p in opaque.split(";") if p.endswith("[textbox0]")).endswith("boxborderw=10[textbox0]"))
+        self.assertTrue(next(p for p in clear.split(";") if p.endswith("[textbox0]")).endswith("colorchannelmixer=aa=0[textbox0]"))
+
+    def test_a7_preview_scales_the_padding_and_wraps_like_the_full(self) -> None:
+        """A7: folga 10 na preview 704/1280 é 6 (5,5 sobe); o texto quebrado da full e o da preview são o mesmo."""
+
+        full, preview, _ = workflow_graphs(box={"padding_px": 10}, text=self.LONG_TEXT, align="left")
+
+        self.assertIn("boxborderw=10", full)
+        self.assertNotIn("boxborderw=6", full)
+        self.assertIn("boxborderw=6", preview)
+        self.assertNotIn("boxborderw=10", preview)
+        self.assertEqual(_scaled_style_pixels(10, 704, 1_280), 6)
+        self.assertIn("x=6:y=6", preview)
+        self.assertIn("x=10:y=10", full)
+        self.assertEqual(drawtext_texts(full), drawtext_texts(preview))
+        self.assertGreater(len(drawtext_texts(full)[0].split("\n")), 1)  # a quebra automática está ativa neste texto
+
+    def test_wrap_width_discounts_both_paddings_of_the_full(self) -> None:
+        """A quebra usa a largura da camada menos as duas folgas (294 - 80 = 214 px), medida pelos glifos da fonte.
+
+        Desde a 2.17.0 a largura é a real (`render/glyphs.py`): cada linha cabe na largura disponível e a palavra seguinte
+        não caberia nela (quebra gulosa), na camada sem caixa (294 px) e com a folga de 40 px dos dois lados (214 px).
+        """
+
+        plain, _, validation = workflow_graphs(text=self.LONG_TEXT, align="left")
+        boxed, _, _ = workflow_graphs(box={"padding_px": 40}, text=self.LONG_TEXT, align="left")
+        (font_file,) = set(validation["_resolved_font_files"].values())
+        metrics = glyphs.font_metrics(font_file)
+        self.assertIsNotNone(metrics)
+
+        def width(text: str) -> float:
+            return metrics.width(text, 32)
+
+        for lines, available in ((drawtext_texts(plain)[0].split("\n"), 294),
+                                 (drawtext_texts(boxed)[0].split("\n"), 214)):
+            with self.subTest(largura=available):
+                self.assertGreater(len(lines), 1)
+                for line, following in zip(lines, lines[1:] + [None]):
+                    self.assertLessEqual(width(line), available, line)
+                    if following is not None:
+                        self.assertGreater(width(f"{line} {following.split()[0]}"), available, line)
+        self.assertGreater(len(drawtext_texts(boxed)[0].split("\n")), len(drawtext_texts(plain)[0].split("\n")))
+
+    def test_a8_order_is_box_then_shadow_then_text_and_the_label_stays_the_same(self) -> None:
+        """A8 no grafo: caixa embaixo, sombra sobre ela, texto por cima; o rótulo `textlayerN` e o resto do grafo não mudam."""
+
+        full, _, _ = workflow_graphs(
+            box={}, shadow={"offset_x_px": 4, "offset_y_px": 4, "blur_px": 0}, outline={"width_px": 2},
+        )
+
+        self.assertIn("[textbox0][textshadow0]overlay=format=auto[textboxshadow0];", full)
+        layer = next(part for part in full.split(";") if part.endswith("[textlayer0]"))
+        self.assertTrue(layer.startswith("[textboxshadow0][textface0]overlay=format=auto,loop="), layer)
+        self.assertIn("[vconcat][textlayer0]overlay=x=", full)
+
+    def test_text_is_offset_by_the_padding_per_alignment(self) -> None:
+        """Esquerda: x = folga; centro: centrado na superfície; direita: recuo da folga; topo: y = folga."""
+
+        left, _, _ = workflow_graphs(box={"padding_px": 7}, align="left")
+        center, _, _ = workflow_graphs(box={"padding_px": 7}, align="center")
+        right, _, _ = workflow_graphs(box={"padding_px": 7}, align="right")
+
+        self.assertIn("x=7:y=7", left)
+        self.assertIn("x=(w-text_w)/2:y=7", center)
+        self.assertIn("x=w-text_w-7:y=7", right)
+
+
+BOX_RENDER_LAYERS: dict[str, dict[str, Any]] = {
+    # nome: campos da camada (posição normalizada no 16:9); todas com "Arial Bold", branco, sem quebra automática
+    "opaque": {"x": 0.02, "y": 0.05, "width": 0.2, "height": 0.4, "text": "I", "size_px": 100,
+               "box": {"color": "#FF0000", "opacity": 1, "padding_px": 10}},
+    "clear": {"x": 0.24, "y": 0.05, "width": 0.2, "height": 0.4, "text": "I", "size_px": 100,
+              "box": {"color": "#FF0000", "opacity": 0, "padding_px": 10}},
+    "half": {"x": 0.46, "y": 0.05, "width": 0.2, "height": 0.4, "text": "I", "size_px": 100,
+             "box": {"color": "#FF0000", "opacity": 0.5, "padding_px": 10}},
+    "pad100": {"x": 0.68, "y": 0.05, "width": 0.3, "height": 0.43, "text": "I", "size_px": 60,
+               "box": {"color": "#FF0000", "padding_px": 100}},
+    "pad0": {"x": 0.68, "y": 0.7, "width": 0.3, "height": 0.28, "text": "I", "size_px": 60,
+             "box": {"color": "#FF0000", "padding_px": 0}},
+    "block": {"x": 0.02, "y": 0.5, "width": 0.4, "height": 0.45, "text": "WWWWWWWW\nW\nWWWW", "size_px": 40,
+              "box": {"color": "#FF0000", "padding_px": 20}},
+    "oneline": {"x": 0.45, "y": 0.52, "width": 0.4, "height": 0.15, "text": "WWWWWWWW", "size_px": 40,
+                "box": {"color": "#FF0000", "padding_px": 20}},
+    "combo": {"x": 0.45, "y": 0.7, "width": 0.2, "height": 0.28, "text": "I", "size_px": 100,
+              "box": {"color": "#FF0000", "padding_px": 20},
+              "shadow": {"offset_x_px": 8, "offset_y_px": 8, "blur_px": 0, "color": "#0000FF", "opacity": 1},
+              "outline": {"width_px": 4, "color": "#00FF00"}},
+}
+"""Letreiros do render real da caixa, em posições que não se sobrepõem; valores em pixels da largura da full (1280)."""
+
+RENDER_W, RENDER_H = 1_280, 720
+COLOR_TOLERANCE = 16
+"""Tolerância por canal: o x264 em crf 23 e o croma 4:2:0 deslocam poucos níveis no miolo de áreas chapadas."""
+
+
+def box_render_plan() -> dict[str, Any]:
+    """Plano 16:9 de um segmento mudo de 1,5 s sobre a fonte clara com os letreiros de `BOX_RENDER_LAYERS`."""
+
+    plan = style_render_plan("16:9", "preserve")
+    plan["layers"] = [
+        {"type": "text", "start_s": 0.2, "end_s": 1.3, "font": "Arial Bold", "color": "#FFFFFF", "align": "left",
+         "wrap": False, **copy.deepcopy(fields)}
+        for fields in BOX_RENDER_LAYERS.values()
+    ]
+    return plan
+
+
+def layer_region(name: str) -> tuple[int, int, int, int]:
+    """Retângulo `(esquerda, topo, direita, base)` do letreiro no quadro de 1280x720, calculado à parte do grafo."""
+
+    fields = BOX_RENDER_LAYERS[name]
+    return (
+        int(fields["x"] * RENDER_W), int(fields["y"] * RENDER_H),
+        min(RENDER_W, math.ceil((fields["x"] + fields["width"]) * RENDER_W)),
+        min(RENDER_H, math.ceil((fields["y"] + fields["height"]) * RENDER_H)),
+    )
+
+
+def find_pixels(frame: "Frame", name: str, predicate: Any) -> tuple[int, int, int, int] | None:
+    """Retângulo `(esquerda, topo, direita, base)` inclusivo dos pixels do letreiro que satisfazem `predicate(r, g, b)`."""
+
+    left, top, right, bottom = layer_region(name)
+    points = [
+        (x, y) for y in range(top, bottom) for x in range(left, right) if predicate(*frame.rgb(x, y))
+    ]
+    if not points:
+        return None
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def is_red(red: int, green: int, blue: int) -> bool:
+    """Pixel da caixa vermelha opaca (os canais seguem a cor `#FF0000` dentro da tolerância)."""
+
+    return red > 255 - COLOR_TOLERANCE and green < COLOR_TOLERANCE and blue < COLOR_TOLERANCE
+
+
+def is_white(red: int, green: int, blue: int) -> bool:
+    """Pixel do miolo branco do texto (o fundo claro tem 224 e a caixa vermelha tem verde 0)."""
+
+    return min(red, green, blue) > 240
+
+
+def white_stem(frame: "Frame", name: str) -> tuple[int, int]:
+    """Canto `(esquerda, topo)` da haste branca do "I" do letreiro, contando só colunas e linhas com 5 pixels ou mais."""
+
+    left, top, right, bottom = layer_region(name)
+    columns: dict[int, int] = {}
+    rows: dict[int, int] = {}
+    for y in range(top, bottom):
+        for x in range(left, right):
+            if is_white(*frame.rgb(x, y)):
+                columns[x] = columns.get(x, 0) + 1
+                rows[y] = rows.get(y, 0) + 1
+    stem_columns = [x for x, count in columns.items() if count >= MIN_STEM_PIXELS]
+    stem_rows = [y for y, count in rows.items() if count >= MIN_STEM_PIXELS]
+    if not stem_columns or not stem_rows:
+        raise AssertionError(f"nenhuma haste branca no letreiro {name}")
+    return min(stem_columns), min(stem_rows)
+
+
+class TextBoxRenderTests(unittest.TestCase):
+    """A3 a A6 e A8 em pixels do quadro da full: cor, opacidade, folga, caixa única e ordem de desenho."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Renderiza uma vez a full 16:9 com todos os letreiros e lê o quadro de 0,7 s."""
+
+        require_tools("ffmpeg", "ffprobe")
+        cls.root = PROJECT_ROOT / f"tmp-text-box-{uuid4().hex}"
+        cls.root.mkdir()
+        cls.addClassCleanup(remove_tree, cls.root)
+        (cls.root / "sources").mkdir()
+        create_light_source(cls.root / "sources" / "light.mp4")
+        (cls.root / "plan.json").write_text(json.dumps(box_render_plan()), encoding="utf-8")
+        approve_workdir(cls.root)
+        render_full(cls.root)
+        cls.frame = Frame(read_rgb_frame(cls.root / "full.mp4", RENDER_W, RENDER_H), RENDER_W, RENDER_H)
+
+    def assert_color(self, x: int, y: int, expected: tuple[int, int, int]) -> None:
+        """O pixel (x, y) tem a cor esperada em cada canal, dentro de `COLOR_TOLERANCE`."""
+
+        actual = self.frame.rgb(x, y)
+        for channel, (got, want) in enumerate(zip(actual, expected)):
+            self.assertLessEqual(abs(got - want), COLOR_TOLERANCE, f"canal {channel} de ({x}, {y}): {actual} != {expected}")
+
+    def test_a3_opaque_red_box_has_the_color_inside_and_the_video_outside(self) -> None:
+        """A3: pixel dentro da caixa e fora dos glifos é vermelho; pixel fora da caixa é o vídeo de baixo (224)."""
+
+        left, top, _, _ = layer_region("opaque")
+        box = find_pixels(self.frame, "opaque", is_red)
+        self.assertIsNotNone(box)
+        self.assert_color(left + 3, top + 3, (255, 0, 0))
+        self.assert_color(box[2] - 3, box[3] - 3, (255, 0, 0))
+        self.assert_color(box[2] + 6, top + 3, (224, 224, 224))
+        self.assert_color(left + 3, box[3] + 6, (224, 224, 224))
+
+    def test_a4_opacity_zero_shows_the_video_and_half_opacity_blends_it(self) -> None:
+        """A4: opacidade 0 deixa os pixels da caixa iguais ao vídeo; 0,5 dá a média entre o vídeo e a cor."""
+
+        clear_left, clear_top, _, _ = layer_region("clear")
+        half_left, half_top, _, _ = layer_region("half")
+        self.assert_color(clear_left + 3, clear_top + 3, (224, 224, 224))
+        self.assertIsNone(find_pixels(self.frame, "clear", is_red))
+        self.assert_color(half_left + 3, half_top + 3, (240, 112, 112))  # (224 + 255) / 2, (224 + 0) / 2
+
+    def test_a5_padding_100_starts_the_box_at_the_layer_corner_and_the_text_100_px_later(self) -> None:
+        """A5: com folga 100 a caixa começa no canto da camada, o texto 100 px depois e nenhuma borda é recortada."""
+
+        left, top, right, bottom = layer_region("pad100")
+        box = find_pixels(self.frame, "pad100", is_red)
+        control = find_pixels(self.frame, "pad0", is_red)
+        self.assertIsNotNone(box)
+        self.assertIsNotNone(control)
+        self.assertLessEqual(abs(box[0] - left), 1)
+        self.assertLessEqual(abs(box[1] - top), 1)
+        self.assertLess(box[2], right - 2)  # direita e base da caixa inteiras, dentro da camada
+        self.assertLess(box[3], bottom - 2)
+        # A caixa cresce 200 px (duas folgas) sobre a de folga 0, que só cobre o texto.
+        self.assertLessEqual(abs((box[2] - box[0]) - (control[2] - control[0]) - 200), 2)
+        self.assertLessEqual(abs((box[3] - box[1]) - (control[3] - control[1]) - 200), 2)
+        # O texto começa 100 px depois do canto: a haste fica a 100 px do que ela tem sem folga.
+        stem_x, stem_y = white_stem(self.frame, "pad100")
+        control_x, control_y = white_stem(self.frame, "pad0")
+        control_left, control_top, _, _ = layer_region("pad0")
+        self.assertLessEqual(abs((stem_x - left) - (control_x - control_left) - 100), 2)
+        self.assertLessEqual(abs((stem_y - top) - (control_y - control_top) - 100), 2)
+
+    def test_a6_three_lines_get_one_continuous_box_as_wide_as_the_longest_line(self) -> None:
+        """A6: três linhas desiguais têm uma caixa só, da largura da linha mais longa (a de uma linha só) mais as folgas."""
+
+        block = find_pixels(self.frame, "block", is_red)
+        one_line = find_pixels(self.frame, "oneline", is_red)
+        self.assertIsNotNone(block)
+        self.assertIsNotNone(one_line)
+        self.assertLessEqual(abs((block[2] - block[0]) - (one_line[2] - one_line[0])), 2)
+        self.assertGreater(block[3] - block[1], 2 * (one_line[3] - one_line[1]))  # três linhas de altura
+        # Contínua: na altura da linha curta do meio a caixa ainda chega à borda direita (não é uma caixa por linha).
+        middle = (block[1] + block[3]) // 2
+        self.assert_color(block[2] - 3, middle, (255, 0, 0))
+        for y in range(block[1] + 2, block[3] - 2, 7):
+            self.assert_color(block[0] + 3, y, (255, 0, 0))
+            self.assert_color(block[2] - 3, y, (255, 0, 0))
+
+    def test_a8_shadow_falls_over_the_box_and_the_outlined_text_over_the_shadow(self) -> None:
+        """A8: no mesmo letreiro, a sombra azul é vista sobre a caixa vermelha e o miolo branco e o contorno ficam por cima."""
+
+        box = find_pixels(self.frame, "combo", is_red)
+        self.assertIsNotNone(box)
+        stem_x, stem_y = white_stem(self.frame, "combo")
+        middle = stem_y + 40
+        stem_right = max(
+            x for x in range(stem_x, layer_region("combo")[2]) if is_white(*self.frame.rgb(x, middle))
+        )
+        self.assert_color(stem_x + 3, middle, (255, 255, 255))  # texto por cima da sombra
+        self.assert_color(stem_right + 4, middle, (0, 255, 0))  # contorno verde (4 px) junto ao miolo; +1 e +2 sofrem o croma 4:2:0
+        self.assert_color(stem_right + 9, middle, (0, 0, 255))  # sombra azul sobre a caixa, além do contorno
+        self.assertTrue(box[0] < stem_x < stem_right + 9 < box[2])
+        self.assert_color(box[0] + 3, middle, (255, 0, 0))  # e a caixa continua embaixo, fora da sombra
 
 
 if __name__ == "__main__":

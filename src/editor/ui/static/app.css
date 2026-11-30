@@ -1,37 +1,65 @@
-/* Interface de revisão, modos Montagem e Fonte (design.md): tokens, grade e componentes.
-   Tema escuro único, valores finais do kit. Sem fonte nem recurso externo (a CSP só aceita /static/).
+/* Interface de revisão, modos Montagem e Fonte (marca MovIA, docs/design/telas): tokens, grade e componentes.
+   Tema escuro único. Fontes e recursos só de /static/ (a CSP não aceita outra origem).
    Ordem do arquivo: tokens, base, shell, barra superior, controles, palco, transporte, timeline, painel,
    modo Fonte, popup de aprovação, toast e responsivo. O modo vem de `<html data-mode>` ("assembly" ou "source"). */
 
-/* --- Tokens (design.md, "Kit mínimo") --- */
+/* --- Fontes da marca (locais, OFL; licenças em ofl-*.txt ao lado) --- */
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/static/space-grotesk-variable.ttf") format("truetype");
+  font-weight: 300 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/jetbrains-mono-variable.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+/* --- Tokens (marca MovIA, docs/design/telas/styles.css) ---
+   Os nomes são os semânticos da interface, lidos também pelo canvas da timeline e pelos testes de contraste, por isso
+   cada valor é um hex literal (sem var()). Correspondência com a marca: bg-base = sala, bg-panel = mesa, bg-raised =
+   trilho, border = linha, text = película, text-muted = monitor, accent = Corte (decisão humana: cursor, seleção,
+   aprovar) e agent = Agente (o que vai para a IA). */
 :root {
   color-scheme: dark;
-  --bg-base: #121214;
-  --bg-panel: #1b1b1f;
-  --bg-raised: #26262c;
-  --bg-hover: #2f2f36;
-  --border: #34343c;
-  --text: #e6e6ea;
-  --text-muted: #9a9aa6;
-  --accent: #4c8dff;
-  --accent-text: #0b1220;
-  --playhead: #ff5c5c;
-  --selection: rgb(76 141 255 / 22%);
-  --ok: #3ecf8e;
-  --warn: #f2b84b;
-  --danger: #ff6b6b;
-  --lane-video: #3b6fd8;
-  --lane-audio: #2fa37a;
-  --lane-text: #b46ad6;
-  --lane-layer: #d08a3a;
-  --lane-caption: #c9b458;
-  --lane-discarded: #3a3a42;
-  --font-ui: system-ui, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --bg-base: #0c0d10;
+  --bg-panel: #14161a;
+  --bg-raised: #1b1e24;
+  --bg-hover: #23272e;
+  --border: #2a2e36;
+  --border-strong: #3a3f49;
+  --text: #eef0f2;
+  --text-muted: #8f96a1;
+  --accent: #ff6a3d;
+  --accent-2: #ff8a63;
+  --accent-text: #1a0a04;
+  --agent: #19c9b6;
+  --agent-text: #03201d;
+  --playhead: #ff6a3d;
+  --selection: rgb(255 106 61 / 12%);
+  --ok: #45b880;
+  --warn: #f4b740;
+  --danger: #ff4d6d;
+  --lane-video: #5a82f0;
+  --lane-audio: #45b880;
+  --lane-text: #a07cf0;
+  --lane-layer: #e07fb4;
+  --lane-caption: #d7b35c;
+  --lane-discarded: #2a2e36;
+  /* Trilhas de `audio_tracks` (phase 18), uma faixa por papel; cada fundo tem contraste de 4,5:1 ou mais com o texto do bloco. */
+  --lane-voice: #6fd39b;
+  --lane-music: #3e9fa8;
+  --lane-effect: #c9894a;
+  --font-ui: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
   /* Altura da timeline: 34% da janela, mínimo 220px (também referência do toast). */
   --timeline-h: max(220px, 34vh);
   /* Altura da barra de transporte: linha do palco, referência do toast e da folga do painel sobreposto. */
-  --transport-h: 40px;
+  --transport-h: 52px;
+  /* Altura da barra de estado do rodapé (T01): referência da grade e do toast. */
+  --foot-h: 28px;
 }
 
 /* --- Base --- */
@@ -48,7 +76,11 @@ button, input, textarea { font: inherit; color: inherit; }
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .grow { flex: 1 1 auto; }
 .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
-.icon { width: 20px; height: 20px; display: block; }
+/* Ícones do sprite: traço de 1,75 na cor do texto, cantos redondos (os paths do sprite não têm estilo próprio). */
+.icon {
+  width: 20px; height: 20px; display: block;
+  fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+}
 .icon-small { width: 16px; height: 16px; flex: none; }
 /* Texto só para leitor de tela (rótulo do seletor de fontes). */
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
@@ -61,108 +93,178 @@ button, input, textarea { font: inherit; color: inherit; }
 .shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 320px;
-  grid-template-rows: 44px auto minmax(0, 1fr) var(--timeline-h);
+  grid-template-rows: 52px auto minmax(0, 1fr) var(--timeline-h) var(--foot-h);
   grid-template-areas:
     "topbar topbar"
     "status status"
     "stage panel"
-    "timeline timeline";
+    "timeline timeline"
+    "foot foot";
   height: 100dvh;
 }
 .shell[data-panel="closed"] {
   grid-template-columns: minmax(0, 1fr);
-  grid-template-areas: "topbar" "status" "stage" "timeline";
+  grid-template-areas: "topbar" "status" "stage" "timeline" "foot";
 }
 .shell[data-panel="closed"] .zone-panel { display: none; }
 
 .zone { min-width: 0; min-height: 0; }
 .zone-topbar { grid-area: topbar; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
 .zone-status { grid-area: status; }
-.zone-stage { grid-area: stage; background: var(--bg-base); display: grid; grid-template-rows: auto minmax(0, 1fr) var(--transport-h); }
-.zone-stage .source-picker { grid-row: 1; }
-.zone-stage .player { grid-row: 2; }
-.zone-stage .transport { grid-row: 3; }
+.zone-foot { grid-area: foot; }
+.zone-stage { grid-area: stage; background: var(--bg-base); display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) var(--transport-h); }
+.zone-stage .source-origin { grid-row: 1; }
+.zone-stage .source-picker { grid-row: 2; }
+.zone-stage .player { grid-row: 3; }
+.zone-stage .transport { grid-row: 4; }
+/* Faixa "Aberta pelo segmento N" (P1, A01): de onde a fonte veio e a volta à montagem, na cor Corte da decisão humana. */
+.source-origin { display: flex; align-items: center; gap: 12px; min-height: 40px; box-sizing: border-box; padding: 0 20px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel)); border-bottom: 1px solid var(--border); }
+.source-origin-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-origin .link-btn { margin: 0; color: var(--accent-2); flex: none; }
 .zone-timeline { grid-area: timeline; background: var(--bg-panel); border-top: 1px solid var(--border);
-  display: grid; grid-template-rows: 28px minmax(0, 1fr); position: relative; }
+  display: grid; grid-template-rows: 38px minmax(0, 1fr); position: relative; }
 .zone-panel { grid-area: panel; background: var(--bg-panel); border-left: 1px solid var(--border);
-  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+  display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.panel-view { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; }
 
-/* --- Barra superior --- */
-.zone-topbar { display: flex; align-items: center; gap: 12px; padding: 0 12px; }
-.workdir { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 28ch; }
-.hash { color: var(--text-muted); font-size: 12px; }
+/* --- Barra superior (T01, T12): três zonas, os modos sempre no centro da janela --- */
+/* As zonas das pontas dividem por igual o que sobra, então o grupo central fica centralizado mesmo com conteúdos de
+   larguras diferentes; quem cede espaço, nesta ordem, é o nome do trabalho, o seletor de plano e o selo (reticências). */
+.zone-topbar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 14px;
+  padding: 0 14px 0 16px; }
+.top-start, .top-end { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.top-end { justify-content: flex-end; }
+.top-end > .seg, .top-end > .btn, .top-end > .icon-btn { flex: none; }
+.brand-mark { width: 18px; height: 20px; flex: none; overflow: visible; }
+.workdir { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; max-width: 28ch; min-width: 0; }
+.crumb-sep { color: var(--border-strong); flex: none; }
+.crumb-sep:has(+ .plan-picker[hidden]) { display: none; }
+.hash { color: var(--text-muted); font: 500 12px/1 var(--font-mono); }
 /* Seletor de plano: ocupa o que o texto pede (até 24ch) e encolhe antes de qualquer outro controle da barra, com o texto
    truncado por reticências; o contêiner e o select têm sempre a mesma largura, então nada passa por cima do vizinho. */
-.plan-picker { display: flex; align-items: center; flex: 0 1 auto; min-width: 9ch; max-width: 24ch; }
+.plan-picker { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 9ch; max-width: 24ch;
+  color: var(--text-muted); }
 .plan-picker .select { width: 100%; min-width: 0; text-overflow: ellipsis; }
 .plan-picker .select[aria-invalid="true"] { border-color: var(--warn, currentColor); }
-.badge { font-size: 12px; padding: 1px 8px; border-radius: 4px; border: 1px solid currentColor; white-space: nowrap; }
-/* Barra superior: os controles (modos, resolução, aprovar, painel) nunca encolhem nem ficam cortados; quem cede espaço,
-   nesta ordem, é o nome do trabalho, o seletor de plano (reticências) e os selos (reticências, com o texto no título). */
-.zone-topbar > .seg, .zone-topbar > .btn, .zone-topbar > .icon-btn { flex: none; }
-.zone-topbar > .badge { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.badge-warn { color: var(--warn); }
-.badge-ok { color: var(--ok); }
-.badge-muted { color: var(--text-muted); }
 
-/* Grupo segmentado (modo e resolução): radios nativos, estilizados como botões unidos. */
-.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; height: 28px; }
+/* Selo de versão: um rótulo por vez. Prioridade: versão desatualizada, depois a situação da aprovação, e "Rascunho"
+   quando não há nenhuma das duas; sem plano carregado (hash oculto) o selo inteiro some. A cor vem do rótulo visível,
+   com um sinal de forma (ponto, losango, anel) além da cor. */
+.version-seal {
+  display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--bg-raised); font-weight: 500;
+  white-space: nowrap; min-width: 0; flex: 0 1 auto; overflow: hidden;
+}
+.version-seal:has(#plan-hash[hidden]) { display: none; }
+.seal-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.seal-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex: none; }
+.version-seal:has(#stale-badge:not([hidden])) #approval-seal,
+.version-seal:has(#stale-badge:not([hidden])) .seal-draft,
+.version-seal:has(#approval-seal:not([hidden])) .seal-draft { display: none; }
+.version-seal:has(#approval-seal.badge-ok:not([hidden])):not(:has(#stale-badge:not([hidden]))) {
+  border-color: rgb(69 184 128 / 45%); background: rgb(69 184 128 / 10%); }
+.version-seal:has(#approval-seal.badge-ok:not([hidden])):not(:has(#stale-badge:not([hidden]))) .seal-dot { background: var(--ok); }
+.version-seal:has(#stale-badge:not([hidden])),
+.version-seal:has(#approval-seal.badge-warn:not([hidden])) { border-color: rgb(244 183 64 / 50%); background: rgb(244 183 64 / 10%); }
+.version-seal:has(#stale-badge:not([hidden])) .seal-dot,
+.version-seal:has(#approval-seal.badge-warn:not([hidden])) .seal-dot { background: var(--warn); border-radius: 2px; transform: rotate(45deg); }
+.version-seal:has(#approval-seal.badge-muted:not([hidden])):not(:has(#stale-badge:not([hidden]))) .seal-dot {
+  background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+
+/* Grupo segmentado (modo, resolução, velocidade): rádios nativos, estilizados como botões numa cápsula. */
+.seg { display: inline-flex; gap: 2px; padding: 2px; box-sizing: border-box; height: 30px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg-base); }
 .seg-item { position: relative; display: block; }
-.seg-item + .seg-item { border-left: 1px solid var(--border); }
 .seg-item input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-.seg-item span { display: block; padding: 0 12px; line-height: 26px; color: var(--text-muted); white-space: nowrap; }
-.seg-item input:checked + span { background: var(--bg-hover); color: var(--text); font-weight: 600; }
+.seg-item span { display: flex; align-items: center; gap: 7px; height: 100%; padding: 0 10px; border-radius: 6px;
+  color: var(--text-muted); white-space: nowrap; font: 500 11px/1 var(--font-mono); }
+.seg-item input:checked + span { background: var(--bg-raised); color: var(--text); }
 .seg-item input:disabled { cursor: not-allowed; }
 .seg-item input:disabled + span { opacity: 0.55; }
 .seg-item input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Abas dos modos: maiores e na fonte da interface. */
+.seg-tabs { height: 34px; padding: 3px; border-radius: 10px; }
+.seg-tabs .seg-item span { padding: 0 14px; border-radius: 7px; font: 500 13px/1 var(--font-ui); }
+.seg-tabs .seg-item input:checked + span { box-shadow: inset 0 0 0 1px var(--border-strong); }
 
 /* --- Botões --- */
 .btn {
-  height: 28px; padding: 0 12px; border: 1px solid var(--border); border-radius: 4px;
-  background: transparent; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 32px; padding: 0 14px; box-sizing: border-box; border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--bg-raised); font-weight: 600; cursor: pointer; white-space: nowrap;
 }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-small { height: 24px; padding: 0 8px; font-size: 12px; }
+.btn-small { height: 26px; padding: 0 10px; font-size: 12px; }
 .btn-wide { width: 100%; }
-/* Ação primária (aprovar): o único botão preenchido da tela; o rótulo curto só existe abaixo de 1024px. */
-.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+/* Ação humana (aprovar): preenchida na cor Corte; o rótulo curto só existe abaixo de 1280px. */
+.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn-primary:disabled { background: transparent; border-color: var(--border); color: var(--text-muted); opacity: 1; }
+/* Ação que vai para a IA (Copiar para IA): preenchida na cor Agente. */
+.btn-agent { background: var(--agent); border-color: var(--agent); color: var(--agent-text); }
+.btn-agent:disabled { background: rgb(25 201 182 / 16%); border-color: rgb(25 201 182 / 30%); color: var(--agent); opacity: 0.7; }
 .label-short { display: none; }
 .icon-btn {
-  width: 32px; height: 32px; padding: 0; border: 0; border-radius: 4px; background: transparent;
-  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; color: var(--text);
+  width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; color: #c3c8cf;
 }
+.icon-btn[aria-expanded="true"] { background: var(--bg-raised); color: var(--text); }
 .icon-btn:disabled, .icon-btn[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
-.range { accent-color: var(--accent); }
+.range { accent-color: var(--text); }
 @media (hover: hover) and (pointer: fine) {
   .btn:not(:disabled):hover, .icon-btn:not(:disabled):not([aria-disabled="true"]):hover { background: var(--bg-hover); }
-  .btn-primary:not(:disabled):hover { background: color-mix(in srgb, var(--accent) 82%, white); }
+  .btn-primary:not(:disabled):hover { background: var(--accent-2); }
+  .btn-agent:not(:disabled):hover { background: #5fe0d2; }
   .seg-item:hover input:not(:checked):not(:disabled) + span { background: var(--bg-raised); color: var(--text); }
 }
 
 /* --- Faixa de estado e aviso de tela pequena --- */
 .statusbar {
-  display: flex; align-items: center; gap: 8px; min-height: 32px; box-sizing: border-box; padding: 0 12px;
-  background: color-mix(in srgb, var(--danger) 16%, var(--bg-panel)); border-bottom: 1px solid var(--danger);
+  display: flex; align-items: center; gap: 10px; min-height: 40px; box-sizing: border-box; padding: 0 16px;
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg-panel)); border-bottom: 1px solid rgb(255 77 109 / 45%);
+  color: #ffc9d3;
 }
+.statusbar .status-icon { color: var(--danger); }
 .statusbar .status-code { color: var(--danger); font-family: var(--font-mono); font-weight: 600; white-space: nowrap; }
 .statusbar .status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .narrow-note { display: none; padding: 4px 12px; font-size: 12px; background: var(--bg-raised); color: var(--text-muted); }
 
+/* --- Barra de estado do rodapé (T01, T13, T14): uma linha fixa com o que o sistema está fazendo --- */
+.zone-foot {
+  display: flex; align-items: center; gap: 18px; padding: 0 16px; overflow: hidden;
+  border-top: 1px solid var(--border); background: var(--bg-base); font: 500 11px/1 var(--font-mono); color: var(--text-muted);
+}
+.foot-item { display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; min-width: 0; }
+.foot-item > span { overflow: hidden; text-overflow: ellipsis; }
+.foot-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
+.foot-warn { color: var(--warn); }
+.foot-warn .icon-small { width: 14px; height: 14px; }
+.foot-server { flex: none; }
+/* Andamento da medição de sonoridade (S4): barra fina e percentual. */
+.foot-progress { position: relative; display: inline-block; width: 60px; height: 3px; border-radius: 2px; background: var(--border-strong);
+  overflow: hidden; }
+.foot-progress i { position: absolute; inset: 0 auto 0 0; background: var(--warn); }
+
 /* --- Palco: player e quadro de scrub --- */
 .player { position: relative; min-height: 0; overflow: hidden; background: var(--bg-base); }
-.loudness-notice { position: absolute; left: 12px; top: 12px; margin: 0; padding: 4px 8px; display: flex; gap: 6px;
-  align-items: center; font-size: 12px; color: var(--text); background: var(--bg-raised); border: 1px solid var(--warn);
-  border-radius: 4px; }
-.loudness-notice[hidden] { display: none; }
-.review-status { position: absolute; left: 12px; bottom: 12px; margin: 0; padding: 4px 8px;
-  border-radius: 4px; background: var(--bg-raised); color: var(--text); font-size: 12px; }
 .player video, .player .scrub {
   position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--bg-base);
 }
-.proxy-badge {
-  position: absolute; top: 8px; left: 8px; padding: 1px 8px; border-radius: 4px; font-size: 12px; font-weight: 600;
-  color: var(--warn); background: var(--bg-raised); border: 1px solid var(--warn);
+/* Cantos do player (T01): cápsulas translúcidas sobre a imagem, acima do vídeo e do quadro de scrub. */
+.player-chip {
+  position: absolute; top: 12px; z-index: 3; display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box;
+  height: 26px; padding: 0 9px; border-radius: 6px; background: rgb(12 13 16 / 78%); border: 1px solid rgb(255 255 255 / 8%);
+  font: 500 11px/1 var(--font-mono); color: #d5d9df; backdrop-filter: blur(6px);
 }
+.chip-start { left: 12px; }
+.chip-end { right: 12px; padding: 0 2px; }
+.seg-flat { height: 22px; padding: 0; border: 0; background: transparent; gap: 2px; }
+.seg-flat .seg-item span { padding: 0 7px; border-radius: 4px; }
+.seg-flat .seg-item input:checked + span { background: var(--border-strong); }
+/* Proxy: a cópia leve das fontes, na cor Agente (algo que a máquina preparou), dentro da cápsula da resolução. */
+.proxy-badge { padding: 0 6px 0 4px; color: var(--agent); font: 500 11px/1 var(--font-mono); }
 .spinner {
   position: absolute; top: 50%; left: 50%; width: 28px; height: 28px; margin: -14px 0 0 -14px; box-sizing: border-box;
   border: 3px solid rgb(255 255 255 / 25%); border-top-color: var(--text); border-radius: 50%;
@@ -170,26 +272,43 @@ button, input, textarea { font: inherit; color: inherit; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 .overlay-msg {
-  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: 80%; text-align: center;
-  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; padding: 24px; text-align: center; background: rgb(7 8 10 / 72%);
 }
-.empty-state { color: var(--text-muted); }
-#player-error { background: var(--bg-raised); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+.empty-state { color: var(--text-muted); background: transparent; max-width: none; }
+#player-error p { font-size: 15px; font-weight: 600; color: #ffc9d3; max-width: 360px; }
+.overlay-icon { width: 30px; height: 30px; color: var(--text); }
 
-/* --- Transporte --- */
+/* --- Transporte (T01): navegação à esquerda, timecode centralizado, ritmo e volume à direita --- */
 .transport {
-  display: flex; align-items: center; gap: 4px; padding: 0 8px; box-sizing: border-box;
-  background: var(--bg-panel); border-top: 1px solid var(--border); min-width: 0;
+  /* As pontas nunca ficam menores que o conteúdo (max-content): com espaço o timecode fica no centro; apertado, ele cede o
+     centro exato mas nenhum controle passa por cima do outro (A15 e A16 de test_ui_layout). */
+  display: grid; grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr); align-items: center;
+  gap: 12px; padding: 0 14px; box-sizing: border-box; background: var(--bg-panel); border-top: 1px solid var(--border);
+  min-width: 0;
 }
-.timecode { font-size: 20px; margin: 0 12px; white-space: nowrap; }
+.transport-start, .transport-end { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.transport-end { justify-content: flex-end; gap: 10px; }
+/* Reproduzir: o único botão cheio do transporte, um círculo claro. */
+.play-btn { width: 36px; height: 36px; margin: 0 4px; border-radius: 50%; background: var(--text); color: var(--bg-base); }
+.play-btn .icon { width: 16px; height: 16px; fill: currentColor; stroke-width: 2.6; }
+@media (hover: hover) and (pointer: fine) {
+  .play-btn:not(:disabled):hover { background: #ffffff; }
+}
+.timecode { font: 500 19px/1 var(--font-mono); letter-spacing: 0.01em; white-space: nowrap; }
+/* Caixas inteiras para as partes do timecode: em linha, a métrica da JetBrains Mono faz o separador invadir a borda do
+   tempo atual e o clique na ponta dele cairia no vizinho. */
+.timecode > span { display: inline-block; white-space: pre; }
 .tc-total, .tc-sep { color: var(--text-muted); }
 .transport .range { width: 96px; }
 /* Velocidade de reprodução: grupo segmentado à direita, junto do volume; não encolhe para não cortar os rótulos. */
-.transport .seg { flex: none; margin-right: 8px; }
+.transport .seg { flex: none; }
+/* Reproduzir seleção: a ação do trecho marcado, na cor Corte da seleção. */
+.btn-selection { border-color: rgb(255 106 61 / 50%); background: rgb(255 106 61 / 10%); color: var(--accent-2); }
 
 /* --- Timeline --- */
-.tl-toolbar { display: flex; align-items: center; gap: 12px; padding: 0 12px; border-bottom: 1px solid var(--border); min-width: 0; }
-.tl-title { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.tl-toolbar { display: flex; align-items: center; gap: 12px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border); min-width: 0; }
+.tl-title { font-size: 13px; font-weight: 600; white-space: nowrap; }
 .tl-hint { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tl-toolbar .range { width: 120px; }
 .tl-scroller { position: relative; overflow: auto; min-height: 0; scrollbar-color: var(--bg-hover) var(--bg-panel); }
@@ -198,50 +317,153 @@ button, input, textarea { font: inherit; color: inherit; }
 .tl-scroller canvas:focus-visible { outline-offset: -2px; }
 .tl-spacer { position: absolute; top: 0; left: 0; width: 1px; height: 1px; pointer-events: none; }
 .tl-tip {
-  position: absolute; z-index: 4; max-width: 360px; padding: 4px 8px; border-radius: 4px; pointer-events: none;
-  background: var(--bg-raised); border: 1px solid var(--border); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+  position: absolute; z-index: 4; max-width: 360px; padding: 6px 10px; border-radius: 8px; pointer-events: none;
+  background: #1f2228; border: 1px solid var(--border-strong); box-shadow: 0 12px 40px rgb(0 0 0 / 50%);
+  font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
-/* --- Painel do trecho --- */
-.panel-title { font-size: 14px; font-weight: 600; padding: 12px 12px 8px; }
-.panel-body { overflow: auto; padding: 0 12px 12px; min-height: 0; }
-.panel-foot { padding: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
-.panel-empty { color: var(--text-muted); }
-.range-box { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin-bottom: 12px; }
+/* --- Painel do trecho (T01, T02) --- */
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 18px 10px; }
+.panel-view > .panel-body { padding-top: 0; }
+.panel-title { font-size: 14px; font-weight: 600; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--text-muted); font-weight: 500; }
+.kbd { font: 500 11px/1 var(--font-mono); padding: 3px 5px; border-radius: 4px; border: 1px solid currentColor; opacity: 0.6; }
+.panel-body { overflow: auto; padding: 0 18px 12px; min-height: 0; }
+.panel-foot { padding: 14px 18px 18px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
+.panel-foot .btn-wide { height: 40px; font-size: 14px; }
+.panel-hint { font-size: 12px; line-height: 1.45; color: var(--text-muted); }
+.panel-empty { color: var(--text-muted); line-height: 1.55; }
+/* Atalhos do painel vazio: rótulo à esquerda, tecla à direita. */
+.panel-keys { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; margin: 16px 0 0; font-size: 12px; color: #c3c8cf; }
+.panel-keys dd { margin: 0; justify-self: end; }
+.panel-keys-title { margin: 20px 0 0; font: 500 10.5px/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--text-muted); }
+.panel-keys .kbd { opacity: 1; color: var(--text-muted); border-color: var(--border-strong); }
+.range-box { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 6px; padding-bottom: 14px;
+  border-bottom: 1px solid var(--border); }
 .range-box dt { color: var(--text-muted); }
-.range-box dd { margin: 0; }
-.panel-section h3 { font-size: 12px; font-weight: 600; margin: 12px 0 4px; color: var(--text-muted); text-transform: none; }
-.panel-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.panel-item { background: var(--bg-raised); border-radius: 4px; padding: 4px 8px; overflow-wrap: anywhere; }
+.range-box dd { margin: 0; font-family: var(--font-mono); font-size: 12px; }
+/* Seção: título em caixa alta com o total à direita; a lista ocupa a linha inteira. */
+.panel-section { display: grid; grid-template-columns: 1fr auto; align-items: baseline; margin-top: 14px; }
+.panel-section h3, .section-count {
+  margin: 0 0 8px; font: 500 10.5px/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted);
+}
+.panel-section > :not(h3):not(.section-count) { grid-column: 1 / -1; }
+.panel-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+/* Item: filete na cor do papel (a mesma da timeline), título e detalhe em mono. */
+.panel-item { --c: var(--border-strong); position: relative; padding: 8px 0 8px 13px; overflow-wrap: anywhere; }
+.panel-item + .panel-item { border-top: 1px solid #1d2026; }
+.panel-item::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--c); }
+.panel-item.kind-video { --c: var(--lane-video); }
+.panel-item.kind-audio { --c: var(--lane-audio); }
+.panel-item.kind-text { --c: var(--lane-text); }
+.panel-item.kind-layer { --c: var(--lane-layer); }
+.panel-item.kind-caption { --c: var(--lane-caption); }
+.panel-item.kind-voice { --c: var(--lane-voice); }
+.panel-item.kind-music { --c: var(--lane-music); }
+.panel-item.kind-effect { --c: var(--lane-effect); }
 .panel-item .item-head { font-weight: 600; }
-.panel-item .item-detail { color: var(--text-muted); font-size: 12px; }
-.panel-none { color: var(--text-muted); }
+.panel-item .item-detail { margin-top: 4px; color: var(--text-muted); font: 400 11px/1.5 var(--font-mono); }
+.panel-none { margin: 0; font-size: 12px; color: #5f6672; }
 .manual-copy p { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
 .manual-copy textarea {
   width: 100%; box-sizing: border-box; resize: vertical; background: var(--bg-base); border: 1px solid var(--border);
-  border-radius: 4px; padding: 8px; font: 12px/1.4 var(--font-mono);
+  border-radius: 8px; padding: 8px; font: 12px/1.4 var(--font-mono);
 }
+
+/* --- Abas do painel e lista de pedidos (P6, A06) --- */
+.panel-tabs { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--border); }
+.panel-tab { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 8px; border: 0;
+  border-bottom: 2px solid transparent; background: none; color: var(--text-muted); font-weight: 500; cursor: pointer; }
+.panel-tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.panel-tab:focus-visible { outline-offset: -2px; }
+.tab-count { min-width: 18px; height: 18px; padding: 0 5px; box-sizing: border-box; border-radius: 9px; background: var(--accent);
+  color: var(--accent-text); font: 600 11px/18px var(--font-mono); text-align: center; }
+.requests-head { margin: 0; padding: 14px 18px 8px; font: 500 10.5px/1 var(--font-mono); letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--text-muted); }
+.requests-list { list-style: none; margin: 0; padding: 0; }
+.request-item { position: relative; padding: 12px 28px 12px 0; border-bottom: 1px solid #1d2026; overflow-wrap: anywhere; }
+.request-head { display: flex; align-items: baseline; gap: 6px; }
+.request-action { font-weight: 600; }
+.request-target { font: 500 10.5px/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); }
+.request-detail { margin-top: 4px; font: 400 11px/1.5 var(--font-mono); color: var(--text-muted); }
+.request-note { margin-top: 4px; font-size: 12.5px; }
+.request-remove { position: absolute; top: 8px; right: 0; width: 24px; height: 24px; color: var(--text-muted); }
+
+/* --- Menu do botão direito (P3 e P5, A04 e A05) --- */
+.ctx-menu { position: fixed; z-index: 30; width: 360px; max-width: calc(100vw - 16px); box-sizing: border-box; padding: 8px;
+  border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-panel); box-shadow: 0 20px 60px rgb(0 0 0 / 55%); }
+.ctx-head { display: flex; justify-content: space-between; gap: 12px; padding: 8px 8px 6px; font: 500 10.5px/1.3 var(--font-mono);
+  color: var(--text-muted); }
+.ctx-label { text-transform: uppercase; letter-spacing: 0.08em; flex: none; }
+.ctx-summary { text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c3c8cf; }
+.ctx-head.is-off .ctx-summary { color: var(--text-muted); }
+.ctx-row { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.ctx-item { height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-raised);
+  text-align: left; font-weight: 500; cursor: pointer; }
+.ctx-item:focus-visible { outline-offset: -2px; }
+.ctx-delete { color: var(--accent-2); }
+.ctx-extra { width: 100%; border-color: transparent; background: transparent; }
+.ctx-sep { height: 1px; margin: 8px 0; background: var(--border); }
+.ctx-note-target { margin: 4px 8px 8px; font: 400 11px/1.5 var(--font-mono); color: var(--text-muted); }
+.ctx-note-label { display: block; margin: 0 8px 6px; font-weight: 600; }
+.ctx-note { width: calc(100% - 16px); margin: 0 8px; height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--accent);
+  border-radius: 8px; background: var(--bg-base); }
+.ctx-note-hint { margin: 6px 8px 4px; font-size: 11.5px; color: var(--text-muted); }
+.ctx-overlap { color: var(--warn); }
+@media (hover: hover) and (pointer: fine) {
+  .ctx-item:hover { background: var(--bg-hover); }
+}
+
+/* --- Edição do texto da legenda (P7, A09 a A11) --- */
+.caption-editor { position: fixed; z-index: 31; width: 400px; max-width: calc(100vw - 16px); box-sizing: border-box; padding: 14px 16px;
+  border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-panel); box-shadow: 0 20px 60px rgb(0 0 0 / 55%);
+  display: flex; flex-direction: column; gap: 10px; }
+.caption-editor-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.caption-editor-title { font-weight: 600; }
+.caption-editor-when { font: 500 11px/1 var(--font-mono); color: var(--text-muted); }
+.caption-editor-field { width: 100%; box-sizing: border-box; min-height: 56px; resize: vertical; padding: 10px 12px;
+  border: 1px solid var(--accent); border-radius: 8px; background: var(--bg-base); font: 14px/1.4 var(--font-ui); }
+.caption-editor-meta { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--text-muted); }
+.caption-editor-info { margin: 0; }
+.caption-editor-count { font-family: var(--font-mono); flex: none; }
+.caption-editor-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.caption-editor-hint { margin-right: auto; font-size: 11.5px; color: var(--text-muted); }
+.ctx-edit { width: 100%; margin-bottom: 4px; }
 
 /* --- Modo Fonte (F6): lista de fontes, seletor, fonte só de áudio, partes usadas --- */
 :root[data-mode="source"] { --timeline-h: max(150px, 24vh); }
 
 .zone-sources {
-  grid-area: sources; display: none; grid-template-rows: auto minmax(0, 1fr); min-height: 0;
+  grid-area: sources; display: none; grid-template-rows: auto minmax(0, 1fr); min-height: 0; padding-top: 14px;
   background: var(--bg-panel); border-right: 1px solid var(--border);
 }
+.sources-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 16px 8px; }
+.sources-head .panel-title { font: 500 10.5px/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--text-muted); }
+.sources-head .section-count { margin: 0; }
 .source-list { list-style: none; margin: 0; padding: 0 0 8px; overflow: auto; min-height: 0; }
-.source-list-empty { padding: 0 12px; }
+.source-list-empty { padding: 0 16px; }
 .source-row {
-  display: flex; flex-direction: column; gap: 2px; width: 100%; box-sizing: border-box; text-align: left;
-  padding: 6px 12px 6px 9px; border: 0; border-left: 3px solid transparent; background: transparent; cursor: pointer;
+  display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; gap: 10px; width: 100%; box-sizing: border-box;
+  text-align: left; padding: 10px 16px; border: 0; background: transparent; cursor: pointer;
 }
-.source-row[aria-current="true"] { background: var(--bg-hover); border-left-color: var(--accent); }
+/* Miniatura (S2) e régua de aproveitamento (S1) da lista de fontes. */
+.source-thumb { width: 52px; height: 30px; border-radius: 4px; background: var(--bg-raised); }
+.source-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.source-ruler { position: relative; display: block; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.source-ruler i { position: absolute; top: 0; bottom: 0; background: var(--lane-video); }
+.source-ruler.kind-audio i { background: var(--lane-audio); }
+.source-row[aria-current="true"] { background: var(--bg-raised); box-shadow: inset 2px 0 0 var(--accent); }
 /* A lista rola e cortaria o anel de foco nas bordas: o anel fica por dentro da linha. */
 .source-row:focus-visible { outline-offset: -2px; }
 .source-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .source-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-detail { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.source-row.is-unavailable .source-name, .source-row.is-unavailable .source-detail { color: var(--danger); }
+.source-row .icon-small { color: var(--text-muted); }
+.source-detail { font-family: var(--font-mono); font-size: 11px; }
+.source-row.is-unavailable .source-name { color: var(--text-muted); }
+.source-row.is-unavailable .source-detail { color: var(--danger); }
 @media (hover: hover) and (pointer: fine) {
   .source-row:hover { background: var(--bg-hover); }
 }
@@ -249,8 +471,8 @@ button, input, textarea { font: inherit; color: inherit; }
 /* Abaixo de 1280px a lista vira este seletor, acima do player. */
 .source-picker { display: none; padding: 8px 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
 .select {
-  width: 100%; height: 28px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--border); border-radius: 4px;
-  background: var(--bg-raised); color: var(--text);
+  width: 100%; height: 30px; box-sizing: border-box; padding: 0 8px 0 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-raised); color: var(--text); font-weight: 500;
 }
 
 /* Fonte só de áudio: sem imagem, o nome da fonte no centro do player. */
@@ -268,25 +490,39 @@ button, input, textarea { font: inherit; color: inherit; }
 .dot-used-audio { background: var(--lane-audio); }
 .dot-partial { background: var(--warn); }
 .dot-discarded { background: var(--lane-discarded); }
+/* Ação dentro de um item (Ver fonte, Ir para a montagem): navegação da revisão, na cor Agente como o resto do painel. */
 .link-btn {
-  margin-top: 4px; padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; font-size: 12px;
-  text-decoration: underline; text-underline-offset: 2px;
+  margin-top: 6px; padding: 0; border: 0; background: none; color: var(--agent); cursor: pointer; font-size: 12.5px;
+  font-weight: 500; text-decoration: underline; text-underline-offset: 2px;
 }
 
 /* --- Popup de aprovação (F8): `<dialog>` modal de 420px, entrada com opacidade e escala (200ms) --- */
 .modal {
-  width: 420px; max-width: calc(100vw - 32px); box-sizing: border-box; margin: auto; padding: 16px;
-  border: 1px solid var(--border); border-radius: 8px; background: var(--bg-raised); color: var(--text);
+  position: relative; width: 460px; max-width: calc(100vw - 32px); box-sizing: border-box; margin: auto; padding: 24px 26px 22px;
+  border: 1px solid var(--border-strong); border-radius: 16px; background: var(--bg-panel); color: var(--text);
+  box-shadow: 0 30px 90px rgb(0 0 0 / 60%);
 }
-.modal::backdrop { background: rgb(0 0 0 / 55%); }
+.modal::backdrop { background: rgb(5 6 8 / 72%); backdrop-filter: blur(2px); }
 .modal:focus-visible { outline: none; }
 .modal[open] { animation: modal-in 200ms ease-out; }
 @keyframes modal-in { from { opacity: 0; transform: scale(0.95); } }
-.modal-title { font-size: 14px; font-weight: 600; }
-.modal-body { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
-.modal-body .range-box { margin-bottom: 0; }
-.modal-warn { color: var(--warn); font-weight: 600; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+/* Insígnia com o símbolo, à esquerda do título e da frase; os fatos e o aviso ocupam a largura toda. */
+.modal-badge { position: absolute; top: 24px; left: 26px; width: 40px; height: 40px; box-sizing: border-box; border-radius: 10px;
+  display: grid; place-items: center; background: rgb(255 106 61 / 12%); border: 1px solid rgb(255 106 61 / 35%); }
+.modal-badge .brand-mark { width: 16px; height: 18px; }
+.modal-title { margin-left: 54px; font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+.modal-body { display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
+.modal-subtitle { margin-left: 54px; color: var(--text-muted); line-height: 1.5; }
+.modal-facts { display: grid; grid-template-columns: 110px 1fr; margin: 8px 0 0; border: 1px solid var(--border); border-radius: 10px;
+  overflow: hidden; font-size: 12.5px; }
+.modal-facts dt, .modal-facts dd { margin: 0; padding: 10px 14px; }
+.modal-facts dt { color: var(--text-muted); }
+.modal-facts dd { font-size: 12px; overflow-wrap: anywhere; }
+.modal-facts dt:not(:first-of-type), .modal-facts dt:not(:first-of-type) + dd { border-top: 1px solid var(--border); }
+.modal-warn { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px;
+  background: rgb(244 183 64 / 9%); border: 1px solid rgb(244 183 64 / 32%); color: #f3d79b; }
+.modal-warn .icon-small { color: var(--warn); }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 /* Indicador do botão "Aprovar" enquanto a aprovação é gravada (as fontes são lidas por inteiro). */
 .btn-busy { display: inline-flex; align-items: center; gap: 8px; }
 .btn-busy::before {
@@ -296,7 +532,7 @@ button, input, textarea { font: inherit; color: inherit; }
 
 /* --- Toast: canto inferior direito, acima da timeline e da barra de transporte --- */
 .toast {
-  position: fixed; right: 16px; bottom: calc(var(--timeline-h) + var(--transport-h) + 16px); z-index: 20; max-width: 360px;
+  position: fixed; right: 16px; bottom: calc(var(--timeline-h) + var(--transport-h) + var(--foot-h) + 16px); z-index: 20; max-width: 360px;
   padding: 8px 12px; border-radius: 8px; background: var(--bg-raised); border: 1px solid var(--border);
   opacity: 0; transform: translateY(8px); pointer-events: none; visibility: hidden;
   transition: opacity 180ms ease-out, transform 180ms ease-out, visibility 0s linear 180ms;
@@ -314,21 +550,25 @@ button, input, textarea { font: inherit; color: inherit; }
       "topbar topbar topbar"
       "status status status"
       "sources stage panel"
-      "timeline timeline timeline";
+      "timeline timeline timeline"
+      "foot foot foot";
   }
   :root[data-mode="source"] .shell[data-panel="closed"] {
     grid-template-columns: 240px minmax(0, 1fr);
-    grid-template-areas: "topbar topbar" "status status" "sources stage" "timeline timeline";
+    grid-template-areas: "topbar topbar" "status status" "sources stage" "timeline timeline" "foot foot";
   }
   :root[data-mode="source"] .zone-sources { display: grid; }
 }
 /* Abaixo de 1280px: o painel vira sobreposição ao abrir, sobre o player; a lista de fontes vira o seletor.
    A folga de `--transport-h` embaixo deixa a barra de transporte (tempo, velocidade, volume) livre, sem painel por cima. */
 @media (max-width: 1279px) {
+  /* Aprovar usa o rótulo curto abaixo de 1280px (T18): o selo de versão precisa do espaço na barra de três zonas. */
+  .label-full { display: none; }
+  .label-short { display: inline; }
   :root[data-mode="source"] .source-picker { display: block; }
   .shell, .shell[data-panel="closed"] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "topbar" "status" "stage" "timeline";
+    grid-template-areas: "topbar" "status" "stage" "timeline" "foot";
   }
   .shell[data-panel="open"] .zone-panel {
     grid-area: stage; justify-self: end; width: 320px; z-index: 6; box-shadow: none; margin-bottom: var(--transport-h);
@@ -337,11 +577,9 @@ button, input, textarea { font: inherit; color: inherit; }
 }
 /* Abaixo de 1024px: a timeline mantém a altura mínima e o player encolhe. */
 @media (max-width: 1023px) {
-  .label-full { display: none; }
-  .label-short { display: inline; }
   .workdir { max-width: 14ch; }
   .zone-topbar { gap: 8px; padding: 0 8px; }
-  .seg-item span { padding: 0 8px; }
+  .seg-item span, .seg-tabs .seg-item span { padding: 0 8px; }
   /* Com o seletor de plano na barra, o hash curto cede o lugar (o título do seletor e o popup de aprovação o mostram). */
   .zone-topbar:has(.plan-picker:not([hidden])) .hash { display: none; }
 }

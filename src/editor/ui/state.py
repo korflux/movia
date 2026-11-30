@@ -3,8 +3,11 @@
 Responsabilidade: manter a última versão válida do plano (e o erro seguro da versão atual, se ela
 for inválida) e atualizá-la quando `plan.json` ou uma fonte declarada muda. A validação é a mesma
 `load_validated_plan` da CLI, sem regra própria (F5): o que `plan validate` recusa a interface mostra
-como erro, mantendo a versão válida anterior marcada como desatualizada. Cada `PlanState` acompanha um plano do
-trabalho: o `plan.json` da raiz (sem nome) ou o de `plans/<nome>/` (`plan_name`); o servidor mantém um por plano em uso
+como erro, mantendo a versão válida anterior marcada como desatualizada. Uma exceção deliberada (phase 19): com
+`audio_processing.ducking` ligado a interface também lê a análise de áudio das fontes de voz
+(`attach_ducking_speech`, a fala que o grafo da revisão exige) e mostra `ANALYSIS_REQUIRED` ou `ANALYSIS_STALE` como erro
+do plano, igual ao render, que `plan validate` e `approve` não recusam; publicada a análise, a vigia revalida sozinha.
+Cada `PlanState` acompanha um plano do trabalho: o `plan.json` da raiz (sem nome) ou o de `plans/<nome>/` (`plan_name`); o servidor mantém um por plano em uso
 (`UiServer.plan_context`) e nenhum deles lê o plano do outro.
 
 A vigia (`PlanState.start`) faz uma sondagem barata de `lstat` a cada `STATE_POLL_INTERVAL_S` e só
@@ -34,13 +37,14 @@ import threading
 from typing import Any, Callable
 
 from ..contracts import EXIT_CODES, CliError
-from ..integrity.approval import sources_fingerprint
-from ..plan.validation import load_validated_plan
+from ..integrity.approval import bound_files, sources_fingerprint
+from ..plan.schema import AUDIO_TRACK_FIELDS
+from ..plan.validation import attach_ducking_speech, load_validated_plan
 from ..render.live import output_frame_rate, source_frame_rate, source_unavailable
 from ..render.proxy import lookup_proxy
 from ..workdir import resolve_plan
 from .limits import STATE_POLL_INTERVAL_S
-from .usage import source_uses, used_count
+from .usage import coverage, source_uses, used_count
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,10 @@ def _error_dict(error: CliError) -> dict[str, str]:
     return {"code": error.code, "message": error.message}
 
 
+ANALYSIS_ERROR_CODES = frozenset({"ANALYSIS_REQUIRED", "ANALYSIS_STALE", "ANALYSIS_INVALID"})
+"""Erros da análise de áudio que o ducking pode devolver à validação (`plan.validation.attach_ducking_speech`)."""
+
+
 def stat_key(path: str | Path) -> tuple[int, int] | None:
     """Tamanho e `mtime_ns` sem seguir links, ou `None` se o arquivo não existe (ou não pode ser lido)."""
 
@@ -103,6 +111,10 @@ def build_view(
 
     Índices são de base 1, como em `plan validate` (`timeline.segments[].index`) e na cópia para a IA
     (`layers[]` e `captions.items`). Levanta `SOURCE_INVALID` se uma fonte sumiu entre a validação e agora.
+
+    Aditivo (phase 18): `audio_tracks` (as trilhas validadas, com os padrões aplicados) só existe quando o plano as declara,
+    e `crossfade_in_s`/`crossfade_out_s` de um segmento só existem ao lado de um corte com `crossfade: true`; sem eles as
+    chaves da visão e de cada segmento são as da 2.9.0.
     """
 
     uses = source_uses(document, validation)
@@ -124,6 +136,10 @@ def build_view(
                 "frame_rate": None if record["kind"] == "image" else source_frame_rate(record),
                 "uses": source_list,
                 "used_count": used_count(source_list),
+                # S3 (Etapa 2): trechos unidos que a montagem lê e a fração da duração que eles cobrem.
+                **dict(zip(("used_parts", "used_fraction"), coverage(source_list, float(record["duration_seconds"] or 0)))),
+                # Dimensões exibidas da fonte de vídeo (o canto do player no modo Fonte e a proporção da tira).
+                **({"width": record["video_width"], "height": record["video_height"]} if record["kind"] == "video" else {}),
             }
         )
 
@@ -156,6 +172,9 @@ def build_view(
                 ],
             }
         )
+        for key in ("crossfade_in_s", "crossfade_out_s"):
+            if key in item:
+                segments[-1][key] = item[key]
 
     layers = []
     for index, layer in enumerate(document.get("layers") or [], start=1):
@@ -193,7 +212,7 @@ def build_view(
         }
 
     profile = validation["profile"]
-    return {
+    view = {
         "plan_sha256": validation["plan_sha256"],
         "sources_fingerprint": fingerprint,
         "duration_s": validation["timeline"]["duration_seconds"],
@@ -208,6 +227,18 @@ def build_view(
         "layers": layers,
         "captions": captions,
     }
+    if validation.get("_resolved_lut_files"):
+        # Aditivo (phase 21): só existe quando o plano usa `input_lut` ou `look`. É o booleano que a página lê para avisar que as
+        # frações aproximam a cor; o caminho do `.cube` nunca sai pelo estado, e a regra "fração diferente de full" é do player.
+        view["uses_lut"] = True
+    if validation.get("audio_tracks"):
+        # Os campos públicos de `AUDIO_TRACK_FIELDS` mais `source_out_s`: o `out_s` validado (fim da leitura da fonte, que
+        # com `loop` é o fim da fonte e não `in_s` + duração), entregue já calculado para a dica da timeline não refazer a regra.
+        view["audio_tracks"] = [
+            {**{key: track[key] for key in sorted(AUDIO_TRACK_FIELDS) if key in track}, "source_out_s": track["out_s"]}
+            for track in validation["audio_tracks"]
+        ]
+    return view
 
 
 def proxy_source_ids(root: Path, validation: dict[str, Any]) -> set[str]:
@@ -260,6 +291,9 @@ class PlanState:
         self._lock = threading.Lock()
         self._reading = StateReading(snapshot=None, error=None, loaded=False)
         self._source_paths: tuple[str, ...] = ()
+        # Com ducking a análise de áudio faz parte do que o plano depende: ver `_analysis_signature`.
+        self._watch_analysis = False
+        self._source_ids: tuple[str, ...] = ()
         self._validated: tuple[Any, Any] | None = None
         # A vigia memoriza também tentativas fracassadas em `_validated`, para não repeti-las.
         # A classificação de fonte ausente precisa da assinatura da última carga bem-sucedida.
@@ -327,10 +361,27 @@ class PlanState:
             if self._stop.wait(self._poll_interval_s):
                 return
 
-    def _signature(self) -> tuple[Any, Any]:
-        """Assinatura barata do que o plano depende: `plan.json` e as fontes da última versão válida."""
+    def _analysis_signature(self) -> tuple[Any, ...]:
+        """Assinatura da análise de áudio que o ducking lê: a pasta `analysis/audio` e o arquivo de cada fonte conhecida.
 
-        return stat_key(self._plan_path), tuple(stat_key(path) for path in self._source_paths)
+        Vazia enquanto o plano não depende da análise (`_watch_analysis` falso: sem ducking ligado na última carga nem
+        recusa de análise). A pasta cobre a publicação de uma análise que ainda não existia (um `ANALYSIS_REQUIRED` na
+        primeira carga, sem fontes conhecidas), e o arquivo cobre a análise refeita no lugar. Plano que não liga o ducking
+        nunca é revalidado por causa dela.
+        """
+
+        if not self._watch_analysis:
+            return ()
+        directory = self._root / "analysis" / "audio"
+        return (stat_key(directory), *(stat_key(directory / f"{source_id}.json") for source_id in self._source_ids))
+
+    def _signature(self) -> tuple[Any, Any]:
+        """Assinatura barata do que o plano depende: `plan.json`, as fontes da última versão válida e a análise do ducking."""
+
+        return (
+            stat_key(self._plan_path),
+            (*(stat_key(path) for path in self._source_paths), *self._analysis_signature()),
+        )
 
     def refresh(self) -> None:
         """Um ciclo da vigia: revalida se a assinatura mudou e ficou estável por dois ciclos seguidos.
@@ -359,6 +410,8 @@ class PlanState:
                 exit_code=EXIT_CODES["STATE"],
             )
         document, validation = load_validated_plan(self._resolved)
+        # Com ducking, a fala vem da análise das fontes de voz (`ANALYSIS_REQUIRED`/`ANALYSIS_STALE` viram o erro do plano).
+        attach_ducking_speech(self._resolved.root, document, validation)
         fingerprint = sources_fingerprint(validation)
         frame_rate = output_frame_rate(document, validation)
         return PlanSnapshot(
@@ -381,6 +434,9 @@ class PlanState:
             if self._on_valid is not None:
                 self._on_valid(snapshot)
         except CliError as error:
+            if error.code in ANALYSIS_ERROR_CODES:
+                # Só o ducking lê a análise: a vigia passa a olhá-la para revalidar quando for publicada ou refeita.
+                self._watch_analysis = True
             previous = self.read().snapshot
             if (error.code == "PLAN_INVALID" and previous is not None
                     and signature[0] == self._valid_plan_key
@@ -393,7 +449,13 @@ class PlanState:
             failure = {"code": "INTERNAL_ERROR", "message": "Falha interna."}
         else:
             self._valid_plan_key = signature[0]
-            self._source_paths = tuple(str(record["path"]) for record in snapshot.validation["sources"])
+            # A vigia olha também as fontes tipográficas e os `.cube` que a aprovação vincula (`bound_files`).
+            self._source_paths = (
+                *(str(record["path"]) for record in snapshot.validation["sources"]),
+                *(path for _, _, path in bound_files(snapshot.validation)),
+            )
+            self._source_ids = tuple(str(record["id"]) for record in snapshot.validation["sources"])
+            self._watch_analysis = bool(snapshot.validation["audio_processing"]["ducking"])
             # O plano fica com a assinatura de antes da validação (se mudou durante ela, o próximo ciclo
             # revalida) e as fontes, da lista nova, medidas agora.
             self._validated = (signature[0], self._signature()[1])

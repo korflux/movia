@@ -155,7 +155,7 @@ class ReviewInterfaceFlowTests(unittest.TestCase):
         capabilities = self.capabilities()
         interface = capabilities["operations"]["ui"]
         approve_contract = capabilities["operations"]["approve"]
-        self.assertEqual(capabilities["cli_version"], "2.8.0")
+        self.assertEqual(capabilities["cli_version"], "2.24.0")
 
         with workspace_tempdir("phase-7") as workdir:
             self.addCleanup(self.stop_interface, workdir)
@@ -268,8 +268,10 @@ class ReviewInterfaceFlowTests(unittest.TestCase):
             self.assertEqual(approved.json["data"]["plan_sha256"], second_hash)
             self.assertFalse((workdir / "preview.mp4").exists(), "a aprovação v2 não depende de preview")
             record = json.loads((workdir / APPROVAL_PATH).read_text(encoding="utf-8"))
-            self.assertEqual(sorted(record), approve_contract["record_fields"])
-            self.assertEqual(record["schema_version"], approve_contract["schema_version"])
+            # O plano tem texto: o registro é o v3 do contrato `binding` (phase 21).
+            binding = approve_contract["binding"]
+            self.assertEqual(sorted(record), binding["record_fields"])
+            self.assertEqual(record["schema_version"], binding["schema_version"])
             self.assertEqual(record["plan_sha256"], second_hash)
             self.assertEqual(record["approved_at"], approved.json["data"]["approved_at"])
             self.assertEqual(
@@ -328,12 +330,14 @@ class ReviewInterfaceFlowTests(unittest.TestCase):
         with workspace_tempdir("phase-7-approve") as workdir:
             self.prepare(workdir, TEXT_BEFORE)
             approved = self.command("approve", workdir=workdir)["data"]
-            self.assertEqual(sorted(approved), sorted(approve_contract["envelope_fields"]))
+            # O plano tem texto: o envelope é o do registro v3 (`binding`), com `fonts` e `luts`.
+            binding = approve_contract["binding"]
+            self.assertEqual(sorted(approved), sorted(binding["envelope_fields"]))
             self.assertNotIn("preview_sha256", approved)
             self.assertFalse((workdir / "preview.mp4").exists())
             record = json.loads((workdir / APPROVAL_PATH).read_text(encoding="utf-8"))
-            self.assertEqual(sorted(record), approve_contract["record_fields"])
-            self.assertEqual(record["schema_version"], approve_contract["schema_version"])
+            self.assertEqual(sorted(record), binding["record_fields"])
+            self.assertEqual(record["schema_version"], binding["schema_version"])
             self.assertEqual(sorted(record["sources"][0]), approve_contract["source_fields"])
 
             # Registro de versão anterior (com `preview_sha256`): a full o recusa sem renderizar nada.

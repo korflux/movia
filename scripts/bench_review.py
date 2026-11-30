@@ -320,10 +320,12 @@ def _probe_payload(root: Path, payload: bytes) -> dict:
 
 def pcm_reference(root: Path, target: float, *, seconds: int = 11) -> dict:
     """Lê prefixo PCM do grafo contínuo a partir de T, sem aplicar EOF no filtro por janela."""
-    from editor.plan.validation import load_validated_plan
+    from editor.plan.validation import attach_ducking_speech, load_validated_plan
     from editor.render import live
 
     document, validation = load_validated_plan(root)
+    # Plano com ducking precisa da fala da análise, como a preview, a full e a revisão (registro de 2026-11-22).
+    attach_ducking_speech(Path(root), document, validation)
     state = live.prepare_review_audio(root, document, validation, target)
     if not state.graph.audio_label:
         return {"target_s": target, "silent": True}

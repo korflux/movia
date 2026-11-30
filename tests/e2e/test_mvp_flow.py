@@ -302,10 +302,12 @@ class MvpFlowTests(unittest.TestCase):
             )
             self.assertEqual(full["data"]["plan_sha256"], approval_document["plan_sha256"])
             self.assertEqual(full["data"]["timeline_duration_seconds"], preview["data"]["timeline_duration_seconds"])
+            # O plano tem texto: registro v3, que vincula também as fontes tipográficas e os `.cube` (phase 21).
             self.assertEqual(
-                set(approval_document), {"schema_version", "approved_at", "plan_sha256", "sources"}
+                set(approval_document),
+                {"schema_version", "approved_at", "plan_sha256", "sources", "fonts", "luts"},
             )
-            self.assertEqual(approval_document["schema_version"], 2)
+            self.assertEqual(approval_document["schema_version"], 3)
             self.assertEqual(
                 full["data"]["approval"],
                 {"approved_at": approval_document["approved_at"], "plan_sha256": approval_document["plan_sha256"]},

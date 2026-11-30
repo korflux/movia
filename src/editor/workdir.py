@@ -4,7 +4,8 @@ Mapa do módulo:
 - validação do trabalho e do `init` (`validate_workdir`, `init_workdir`);
 - plano resolvido (`ResolvedPlan`, `resolve_plan`, `as_resolved_plan`, `list_plan_names`): fonte única de
   onde ficam `plan.json`, `approval.json`, `preview.mp4` e `full.mp4` de cada plano;
-- layouts e publicação atômica por artefato (`prepare_*_layout`, `publish_*`).
+- layouts e publicação atômica por artefato (`prepare_*_layout`, `publish_*`), inclusive a legenda exportada
+  (`prepare_captions_layout`, `publish_captions_atomic`: `captions.srt` ou `captions.vtt` na pasta do plano).
 """
 
 from __future__ import annotations
@@ -25,7 +26,13 @@ SOURCE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 PROXY_DIRECTORY = "proxy"
 """Pasta do cache de proxies dentro do trabalho; fonte única para o layout e para `capabilities`."""
 INIT_DIRECTORY_PATHS = (".tmp", "analysis", "analysis/audio", "analysis/transcription", "frames")
-_KNOWN_ROOT_ARTIFACTS = ("plan.json", "approval.json", "preview.mp4", "full.mp4")
+CAPTION_FORMATS = ("srt", "vtt")
+"""Formatos da legenda exportada (`captions.<fmt>`); fonte única, reexportada como `render.subtitles.SUBTITLE_FORMATS`.
+
+Mora aqui, e não em `render/subtitles.py`, porque o `workdir` é a camada mais baixa: `subtitles` importa o grafo, que
+importa a validação do plano, que importa este módulo."""
+_KNOWN_ROOT_ARTIFACTS = ("plan.json", "approval.json", "preview.mp4", "full.mp4",
+                         *(f"captions.{fmt}" for fmt in CAPTION_FORMATS))
 _KNOWN_FRAME_FILE = re.compile(r"^frame-\d{4}\.png$")
 PLANS_DIRECTORY = "plans"
 """Pasta dos planos extras dentro do trabalho (`plans/<nome>/plan.json`); nenhuma leitura a cria."""
@@ -91,6 +98,15 @@ class PreviewLayout:
 @dataclass(frozen=True)
 class FullLayout:
     """Representa o destino único da full e o diretório temporário do trabalho."""
+
+    root: Path
+    temporary: Path
+    destination: Path
+
+
+@dataclass(frozen=True)
+class CaptionsLayout:
+    """Representa o destino da legenda exportada (`captions.srt` ou `captions.vtt` na pasta do plano) e o temporário."""
 
     root: Path
     temporary: Path
@@ -745,7 +761,7 @@ def _prepare_render_layout(
     destination: Path,
     artifact_name: str,
 ) -> tuple[Path, Path, Path]:
-    """Valida o destino de um render MP4 antes de criar temporários ou chamar o FFmpeg.
+    """Valida o destino de um artefato do plano (preview.mp4, full.mp4 ou a legenda exportada) antes de criar temporários ou chamar o FFmpeg.
 
     O temporário é sempre o `.tmp` da raiz, compartilhado por todos os planos; só o destino varia.
     """
@@ -896,7 +912,7 @@ def publish_proxy_atomic(layout: ProxyLayout, staging: Path, metadata_payload: b
 
 
 def relative_artifact_path(
-    layout: WorkdirLayout | FramesLayout | PreviewLayout | FullLayout | ApprovalLayout,
+    layout: WorkdirLayout | FramesLayout | PreviewLayout | FullLayout | ApprovalLayout | CaptionsLayout,
 ) -> str:
     """Retorna o caminho do artefato relativo ao trabalho para respostas estáveis."""
 
@@ -1085,8 +1101,25 @@ def publish_full_atomic(layout: FullLayout, staging: Path) -> None:
     _publish_render_atomic(layout, staging, "full")
 
 
-def publish_approval_atomic(layout: ApprovalLayout, payload: bytes) -> None:
-    """Publica o registro completo sem substituir uma aprovação por estado parcial."""
+def prepare_captions_layout(workdir: str | Path | ResolvedPlan, fmt: str) -> CaptionsLayout:
+    """Prepara `captions.<fmt>` na pasta do plano (raiz por padrão) e rejeita destino não regular antes de gravar.
+
+    `fmt` já vem da allowlist da CLI (`srt` ou `vtt`); o destino é sempre `plan.directory`, então o nome nunca
+    carrega entrada externa. Link, junção ou diretório no destino é `OUTPUT_INVALID`, sem escrever através dele.
+    """
+
+    plan = as_resolved_plan(workdir)
+    root, temporary, destination = _prepare_render_layout(plan, plan.directory / f"captions.{fmt}", "legenda")
+    return CaptionsLayout(root=root, temporary=temporary, destination=destination)
+
+
+def publish_captions_atomic(layout: CaptionsLayout, payload: bytes) -> None:
+    """Publica a legenda inteira por arquivo temporário em `.tmp` e substituição atômica, preservando a anterior em falha.
+
+    Mesma construção de `publish_approval_atomic`: o destino é conferido de novo logo antes da troca (pode ter
+    mudado desde o `prepare_captions_layout`), o temporário é gravado e sincronizado antes de `os.replace` e some em
+    qualquer saída, então a pasta do plano nunca vê um arquivo parcial nem um temporário que sobrou.
+    """
 
     temporary_path: Path | None = None
     try:
@@ -1096,13 +1129,13 @@ def publish_approval_atomic(layout: ApprovalLayout, payload: bytes) -> None:
             or has_reparse_ancestor(layout.destination.parent)
         ):
             raise _error(
-                "OUTPUT_PUBLISH_FAILED",
-                "O destino da aprovação mudou para um estado não seguro.",
-                EXIT_CODES["OPERATION"],
+                "OUTPUT_INVALID",
+                "O destino da legenda deve ser um arquivo regular dentro do trabalho.",
+                EXIT_CODES["STATE"],
             )
 
         descriptor, raw_temporary_path = tempfile.mkstemp(
-            prefix=".approval-",
+            prefix=".captions-",
             suffix=".tmp",
             dir=layout.temporary,
         )
@@ -1115,7 +1148,7 @@ def publish_approval_atomic(layout: ApprovalLayout, payload: bytes) -> None:
         if not is_regular_path(temporary_path):
             raise _error(
                 "OUTPUT_PUBLISH_FAILED",
-                "O arquivo temporário da aprovação não pôde ser validado.",
+                "O arquivo temporário da legenda não pôde ser validado.",
                 EXIT_CODES["OPERATION"],
             )
         os.replace(temporary_path, layout.destination)
@@ -1125,7 +1158,7 @@ def publish_approval_atomic(layout: ApprovalLayout, payload: bytes) -> None:
     except OSError as error:
         raise _error(
             "OUTPUT_PUBLISH_FAILED",
-            "Não foi possível publicar a aprovação completa.",
+            "Não foi possível publicar a legenda completa.",
             EXIT_CODES["OPERATION"],
         ) from error
     finally:
@@ -1134,3 +1167,76 @@ def publish_approval_atomic(layout: ApprovalLayout, payload: bytes) -> None:
                 temporary_path.unlink()
             except OSError:
                 pass
+
+
+def _publish_file_atomic(temporary: Path, destination: Path, payload: bytes, *, prefix: str, of: str, whole: str) -> None:
+    """Grava `payload` num temporário de `temporary`, com `fsync`, e o troca pelo `destination` de uma vez (`os.replace`).
+
+    Fonte única da publicação de um arquivo inteiro do trabalho (aprovação e plano): nunca deixa o destino pela metade, recusa
+    destino que virou link ou cujo ancestral é ponto de reanálise, e apaga o temporário em qualquer falha. `of` e `whole`
+    completam as mensagens públicas ("da aprovação", "a aprovação completa").
+    """
+
+    temporary_path: Path | None = None
+    try:
+        _ensure_directory(temporary)
+        if _lexists(destination) and (
+            not is_regular_path(destination)
+            or has_reparse_ancestor(destination.parent)
+        ):
+            raise _error(
+                "OUTPUT_PUBLISH_FAILED",
+                f"O destino {of} mudou para um estado não seguro.",
+                EXIT_CODES["OPERATION"],
+            )
+
+        descriptor, raw_temporary_path = tempfile.mkstemp(
+            prefix=prefix,
+            suffix=".tmp",
+            dir=temporary,
+        )
+        temporary_path = Path(raw_temporary_path)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        if not is_regular_path(temporary_path):
+            raise _error(
+                "OUTPUT_PUBLISH_FAILED",
+                f"O arquivo temporário {of} não pôde ser validado.",
+                EXIT_CODES["OPERATION"],
+            )
+        os.replace(temporary_path, destination)
+        temporary_path = None
+    except CliError:
+        raise
+    except OSError as error:
+        raise _error(
+            "OUTPUT_PUBLISH_FAILED",
+            f"Não foi possível publicar {whole}.",
+            EXIT_CODES["OPERATION"],
+        ) from error
+    finally:
+        if temporary_path is not None and _lexists(temporary_path):
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+
+
+def publish_approval_atomic(layout: ApprovalLayout, payload: bytes) -> None:
+    """Publica o registro completo sem substituir uma aprovação por estado parcial."""
+
+    _publish_file_atomic(layout.temporary, layout.destination, payload, prefix=".approval-", of="da aprovação",
+                         whole="a aprovação completa")
+
+
+def publish_plan_atomic(plan: ResolvedPlan, payload: bytes) -> None:
+    """Publica o `plan.json` inteiro do plano resolvido (raiz ou `plans/<nome>/`), sem nunca deixá-lo pela metade.
+
+    Usada só pela edição do texto da legenda na revisão (P7, `ui/caption_edit.py`), a única escrita da interface no plano;
+    o temporário fica em `<raiz>/.tmp`, como o das outras publicações.
+    """
+
+    _publish_file_atomic(plan.root / ".tmp", plan.plan, payload, prefix=".plan-", of="do plano", whole="o plano completo")

@@ -56,8 +56,20 @@ async function getJson(path, signal) {
  * `plans` lista a raiz e cada plano do trabalho com o estado dele (o seletor); `plan_name` diz de qual plano são o `plan` e
  * o `approval`.
  */
-export function getState() {
-  return getJson(`/api/state${planParam("?")}`);
+/** Última resposta de `getState` com o `ETag` e o caminho dela (que inclui o plano pedido). */
+let lastState = { path: null, etag: null, data: null };
+
+export async function getState() {
+  // `ETag` (2.18.0): a consulta de cada segundo manda a versão que já tem; 304 reaplica a mesma resposta, sem o JSON
+  // inteiro. A lembrança é por caminho, então a troca de plano (outro `?plan=`) nunca reaproveita o estado de outro plano.
+  const path = `/api/state${planParam("?")}`;
+  const headers = lastState.path === path && lastState.etag ? { "If-None-Match": lastState.etag } : {};
+  const response = await fetch(path, { credentials: "same-origin", cache: "no-store", headers });
+  if (response.status === 304 && lastState.path === path) return lastState.data;
+  if (!response.ok) throw await failure(response);
+  const data = (await response.json()).data;
+  lastState = { path, etag: response.headers.get("ETag"), data };
+  return data;
 }
 
 // --- Revisão: vínculo por página, janelas de vídeo e áudio contínuo ---
@@ -187,7 +199,8 @@ export async function getReviewAudio(lease, t, signal) {
  * Regiões do episódio já prontas no servidor e situação da pré-carga (phase 9, passo 5), e o quadro `frame` do cursor,
  * que o servidor usa para ordenar a fila em volta dele. Devolve `{ resolution, total, ready, ranges, preparing, measuring }`,
  * com `ranges` em quadros da grade da abertura (`[primeiro, fim)`) e `measuring` verdadeiro enquanto o servidor mede o ganho
- * de normalização do áudio (phase 15: o áudio fica mudo até acabar); resposta fora do formato é recusada.
+ * de normalização do áudio (phase 15). Durante a medição, `gain_provisional` diz que o áudio já sai com a estimativa (UI-04)
+ * e `audio_gain_db` é o ganho que o áudio servido leva; antes da estimativa ele sai mudo. Resposta fora do formato é recusada.
  */
 export async function getReviewStatus(lease, frame, signal) {
   const query = new URLSearchParams({ lease, frame: String(frame) });
@@ -198,13 +211,19 @@ export async function getReviewStatus(lease, frame, signal) {
   const data = (await response.json()).data;
   const valid = Number.isSafeInteger(data?.total) && Number.isSafeInteger(data?.ready) && typeof data?.preparing === "boolean"
     && typeof data?.measuring === "boolean" && Array.isArray(data?.ranges)
+    // `measuring_progress` (S4, 2.22.0) é opcional: de 0 a 1 enquanto mede, nulo fora disso.
+    && (data.measuring_progress == null || (typeof data.measuring_progress === "number" && data.measuring_progress >= 0
+      && data.measuring_progress <= 1))
+    // `gain_provisional` e `audio_gain_db` (UI-04, 2.23.0) são opcionais: booleano e número finito de -30 a +30 dB ou nulo.
+    && (data.gain_provisional == null || typeof data.gain_provisional === "boolean")
+    && (data.audio_gain_db == null || (Number.isFinite(data.audio_gain_db) && Math.abs(data.audio_gain_db) <= 30))
     && data.ranges.every((range) => Array.isArray(range) && range.length === 2 && Number.isSafeInteger(range[0])
       && Number.isSafeInteger(range[1]) && range[0] >= 0 && range[0] < range[1]);
   if (!valid) throw new ApiError("PLAYBACK_FAILED", "Os metadados da revisão são inválidos.", 0);
   return data;
 }
 
-/** Trecho da montagem `[start, end]`: segmentos, camadas, legendas e o texto "Copiar para IA". */
+/** Trecho da montagem `[start, end]`: segmentos, camadas, legendas e o texto "Copiar para IA"; com `audio_tracks` no plano vem também `tracks`. */
 export function getSelection(start, end, signal) {
   return getJson(`/api/selection?start=${selectionParam(start)}&end=${selectionParam(end)}${planParam("&")}`, signal);
 }
@@ -245,6 +264,38 @@ export async function approve(planSha256, sourcesFingerprint, plan = activePlan)
   return (await response.json()).data;
 }
 
+/**
+ * Texto "Copiar pedidos para IA" da lista de pedidos (P6): `{ text, count }`. `planSha256` é a versão que a página exibe; se
+ * o plano mudou, o servidor responde `PLAN_CHANGED` e a lista deixa de valer. Só lê: nada é gravado.
+ */
+export async function requestsText(planSha256, requests, plan = activePlan) {
+  const response = await fetch("/api/requests/text", {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ plan_sha256: planSha256, requests, ...(plan === null ? {} : { plan }) }),
+  });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).data;
+}
+
+/**
+ * Grava o texto da legenda `index` (base 1) no plano da página (P7): `{ plan_sha256, index, occurrences }` da versão gravada.
+ * `planSha256` é a versão exibida; se o plano mudou no meio, o servidor responde `PLAN_CHANGED` e não grava nada.
+ */
+export async function captionText(planSha256, index, text, plan = activePlan) {
+  const response = await fetch("/api/captions/text", {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ plan_sha256: planSha256, index, text, ...(plan === null ? {} : { plan }) }),
+  });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).data;
+}
+
 // --- Modo Fonte: o mesmo conjunto de chamadas, sobre uma fonte inteira (`source_id` do plano) ---
 
 /** Trecho `[start, end]` da fonte: situação (usado, descartado, parcial), partes usadas e o texto "Copiar para IA". */
@@ -269,4 +320,22 @@ export async function getSourceFrame(sourceId, t, res, fps, signal) {
   );
   if (!response.ok) throw await failure(response);
   return response.blob();
+}
+
+/**
+ * Tira de quadros da fonte de vídeo inteira (P2, S2): `{ blob, tiles, tileWidth, tileHeight }`, um JPEG em mosaico de uma
+ * linha com `tiles` quadros espalhados pela duração.
+ */
+export async function getSourceStrip(sourceId, signal) {
+  const response = await fetch(`/api/source/strip?source_id=${encodeURIComponent(sourceId)}${planParam("&")}`,
+    { credentials: "same-origin", cache: "no-store", signal });
+  if (!response.ok) throw await failure(response);
+  const header = (name) => Number(response.headers.get(name));
+  return { blob: await response.blob(), tiles: header("X-Editor-Tiles"), tileWidth: header("X-Editor-Tile-Width"),
+    tileHeight: header("X-Editor-Tile-Height") };
+}
+
+/** Picos do áudio da fonte inteira (P2): `{ buckets, peaks, has_audio }`, cada pico de 0 a 255. */
+export function getSourcePeaks(sourceId, signal) {
+  return getJson(`/api/source/peaks?source_id=${encodeURIComponent(sourceId)}${planParam("&")}`, signal);
 }

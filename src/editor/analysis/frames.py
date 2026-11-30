@@ -1,4 +1,12 @@
-"""Extração local de frames e manifesto temporal determinístico."""
+"""Extração local de frames e manifesto temporal determinístico.
+
+Duas origens, a mesma seleção (`--timestamps` ou `--interval-s`), o mesmo staging e a mesma publicação atômica em
+`frames/<source-id>/` com `manifest.json` (`schema_version` 1):
+- `extract_frames`: um arquivo de vídeo local (`--input`), quadro a quadro pelo FFprobe;
+- `extract_timeline_frames`: a montagem do plano (`--timeline`), quadro composto no canvas da full pelo grafo da
+  full (`render.live.extract_timeline_png`). É o que a auditoria da skill usa no lugar de uma `preview.mp4`
+  exportada; o manifesto leva `source.kind: "timeline"`, o plano e o `plan_sha256` em vez do arquivo.
+"""
 
 from __future__ import annotations
 
@@ -15,8 +23,11 @@ from uuid import uuid4
 from .. import media, process
 from ..contracts import CliError, EXIT_CODES
 from ..dependencies import is_regular_path
+from ..plan.validation import load_validated_plan
+from ..render import live
 from ..workdir import (
     FramesLayout,
+    ResolvedPlan,
     prepare_frames_layout,
     publish_frames_atomic,
     relative_artifact_path,
@@ -429,4 +440,97 @@ def extract_frames(
         "source_id": source_id,
         "source_sha256": source_hash,
         "duration_seconds": round(source.duration_seconds, 6),
+    }
+
+
+TIMELINE_SOURCE_ID = "timeline"
+"""`source_id` padrão dos quadros da montagem do plano da raiz; o de `plans/<nome>/` é `timeline-<nome>`."""
+
+
+def timeline_source_id(plan: ResolvedPlan) -> str:
+    """`frames/<id>` padrão dos quadros da montagem: um por plano, para um plano nunca sobrescrever os quadros do outro."""
+
+    return TIMELINE_SOURCE_ID if plan.directory == plan.root else f"{TIMELINE_SOURCE_ID}-{plan.directory.name}"
+
+
+def extract_timeline_frames(
+    plan: ResolvedPlan,
+    source_id: str,
+    *,
+    timestamps: str | Sequence[object] | None = None,
+    interval_seconds: object | None = None,
+    start_seconds: object | None = None,
+    end_seconds: object | None = None,
+) -> dict[str, Any]:
+    """Valida o plano, compõe cada instante pedido da montagem e publica os PNGs com manifesto temporal.
+
+    Os instantes são da timeline (0 até a duração da montagem, fim exclusivo), validados antes de qualquer FFmpeg; o
+    efetivo é o pedido colado na grade de quadros da saída. O plano é lido e validado uma vez (`load_validated_plan`), e
+    plano inválido falha com `PLAN_INVALID` sem gravar nada. Não exige aprovação nem preview, e não grava fora de
+    `frames/<source-id>/` e do `.tmp` da raiz.
+
+    Os instantes próximos (até `live.TIMELINE_BATCH_SPAN_S` do primeiro do grupo) saem de um único FFmpeg
+    (`live.extract_timeline_pngs`, 2.18.0), com os mesmos pixels do quadro único; instantes distantes abrem um processo
+    cada, que faz o seek direto.
+    """
+
+    validate_source_id(source_id)
+    parsed_selection = _parse_selection(timestamps, interval_seconds, start_seconds, end_seconds)
+    document, validation = load_validated_plan(plan)
+    duration = float(validation["timeline"]["duration_seconds"])
+    mode, requested_timestamps = _resolve_selection(parsed_selection, duration)
+    layout = prepare_frames_layout(plan.root, source_id)
+    staging = _create_staging_directory(layout, source_id)
+    try:
+        manifest_frames: list[dict[str, Any]] = []
+        composed = live.extract_timeline_pngs(plan.root, document, validation,
+                                              [float(requested) for requested in requested_timestamps])
+        for index, (requested, (effective, image)) in enumerate(zip(requested_timestamps, composed, strict=True),
+                                                                 start=1):
+            if not image.startswith(PNG_SIGNATURE):
+                raise CliError(code="FRAME_EXTRACTION_FAILED", message="O FFmpeg não produziu um PNG válido.",
+                               exit_code=EXIT_CODES["OPERATION"])
+            filename = f"frame-{index:04d}.png"
+            try:
+                with (staging / filename).open("xb") as stream:
+                    stream.write(image)
+            except OSError as error:
+                raise CliError(code="OUTPUT_PUBLISH_FAILED", message="Não foi possível gravar o frame da montagem.",
+                               exit_code=EXIT_CODES["OPERATION"]) from error
+            manifest_frames.append(
+                {
+                    "index": index,
+                    "path": (layout.frames / filename).relative_to(layout.root).as_posix(),
+                    "timestamp_effective_s": round(float(effective), 6),
+                    "timestamp_requested_s": _json_seconds(requested),
+                }
+            )
+        manifest = {
+            "frames": manifest_frames,
+            "schema_version": 1,
+            "selection": {"mode": mode},
+            "source": {
+                "duration_seconds": round(duration, 6),
+                "id": source_id,
+                "kind": "timeline",
+                "plan": plan.relative_plan_path,
+                "plan_sha256": validation["plan_sha256"],
+            },
+        }
+        _write_manifest(staging, _serialize_manifest(manifest))
+        publish_frames_atomic(layout, staging)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    return {
+        "artifact_path": str(layout.destination),
+        "frame_count": len(manifest_frames),
+        "relative_artifact_path": relative_artifact_path(layout),
+        "source_id": source_id,
+        "kind": "timeline",
+        "plan": plan.relative_plan_path,
+        "plan_sha256": validation["plan_sha256"],
+        "duration_seconds": round(duration, 6),
     }

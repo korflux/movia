@@ -184,6 +184,19 @@ class BufferQueue {
 }
 
 /** Cria um controlador por página e mantém sua lease independente durante a pausa. */
+/**
+ * Etiqueta segura de uma falha da reprodução, para a mensagem dizer onde a revisão falhou: o código da API (`PLAYBACK_FAILED`,
+ * `HTTP 0`) ou o nome do erro do navegador (`QuotaExceededError`, `TypeError` de rede). Nunca a mensagem do erro, que pode
+ * trazer a URL com o vínculo. Criada em 2026-11-29 para os erros relatados no Chrome que não se reproduziram aqui.
+ */
+export function failureTag(error) {
+  if(error instanceof api.ApiError) return error.code || `HTTP ${error.status}`;
+  return error?.name || 'Erro';
+}
+
+/** Mensagem de falha com a etapa e a etiqueta: "Não foi possível preparar este trecho. (janela: TypeError)". */
+export const failureMessage=(message,stage,error)=>`${message} (${stage}: ${failureTag(error)})`;
+
 export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onFrame=()=>{}, onPreload=()=>{}, onMeasuring=()=>{}}) {
   let generation=0, seekGeneration=0, audioGeneration=0, session=null, media=null, objectUrl=null;
   let lifeAbort=null, videoAbort=null, audioAbort=null, audioReader=null;
@@ -195,8 +208,10 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
   let openContext=null, heartbeatTimer=null, hiddenContext=null, silentFrom=null;
   let ready=[], versionOutdated=false;
   // Medicao do ganho de normalizacao no servidor (phase 15, decisao 14): enquanto dura, o servidor serve o video e o scrub na
-  // hora e o audio mudo (204); `measuring` e o que o ultimo estado disse. Quando ela termina o audio entra sem recarregar a pagina.
-  let measuring=false;
+  // hora; o audio sai mudo (204) ate a estimativa no PCM e depois com ela (UI-04, 2.23.0). `measuring` e o que o ultimo estado
+  // disse, `provisional` diz se o audio ja sai com a estimativa e `heardGain` e o ganho dela (dB). Quando a estimativa chega o
+  // audio mudo entra; quando a medicao termina o audio so e reaberto se ainda estava mudo ou se o ganho final e outro.
+  let measuring=false, provisional=false, heardGain=null;
   // Quando a antecipacao de cada janela terminou pela ultima vez (primeiro quadro -> relogio em ms), para `PREFETCH_COOLDOWN_MS`.
   let prefetchedAt=new Map();
   // Quadros de uma janela (a maior vista): estima o alcance de um pedido antes de os cabecalhos dizerem o intervalo.
@@ -281,7 +296,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
   function pageshow(event) {
     if(!event.persisted||!hiddenContext)return;
     const saved=hiddenContext;hiddenContext=null;
-    void open(saved.context,saved.time).then(()=>saved.playing?play():undefined).catch(()=>status('error','Não foi possível retomar a revisão.'));
+    void open(saved.context,saved.time).then(()=>saved.playing?play():undefined).catch(error=>status('error',failureMessage('Não foi possível retomar a revisão.','retomada',error)));
   }
   globalThis.addEventListener?.('pagehide',pagehide);
   globalThis.addEventListener?.('pageshow',pageshow);
@@ -298,7 +313,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
       await Promise.all([videoQueue?.tail,audioQueue?.tail]);
       if(active(mine)&&currentWindow===window&&audioEnded&&media?.readyState==='open'&&
          !videoBuffer?.updating&&!audioBuffer?.updating) media.endOfStream();
-    } catch(error) {if(active(mine)&&error?.name!=='AbortError')status('error','Não foi possível concluir a reprodução.');}
+    } catch(error) {if(active(mine)&&error?.name!=='AbortError')status('error',failureMessage('Não foi possível concluir a reprodução.','fim',error));}
   }
 
   /** Mostra somente quadro correspondente a ultima busca; a inscricao antecede currentTime. */
@@ -428,7 +443,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
       if(!delivered) {rejectFirst(error);return;}
       if(!active(mine)||signal.aborted||error?.name==='AbortError') return;
       if(waitForVersion(error)) return;
-      status('error','Não foi possível preparar este trecho.');
+      status('error',failureMessage('Não foi possível preparar este trecho.','janela',error));
     });
     return firstData;
   }
@@ -450,7 +465,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     loadVideo(window.end,mine,controller.signal,'ahead').then(()=>{prefetchedAt.set(window.end,Date.now());}).catch(error=>{
       if(!active(mine)||controller.signal.aborted||error?.name==='AbortError')return;
       if(waitForVersion(error))return;
-      status('error','Não foi possível preparar o próximo trecho.');
+      status('error',failureMessage('Não foi possível preparar o próximo trecho.','próxima janela',error));
     }).finally(()=>{if(prefetch?.controller===controller){prefetch=null;onProgress();}});
   }
 
@@ -468,7 +483,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
   function windowFailed(error,mine,signal) {
     if(!active(mine)||signal.aborted||error?.name==='AbortError')return;
     if(waitForVersion(error))return;
-    status('error','Não foi possível preparar este trecho.');
+    status('error',failureMessage('Não foi possível preparar este trecho.','janela',error));
   }
 
   /**
@@ -556,7 +571,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     } catch(error) {
       firstAppend.reject(error);
       if(active(mine)&&!controller.signal.aborted&&error?.name!=='AbortError'&&!waitForVersion(error))
-        status('error','Não foi possível reproduzir o áudio.');
+        status('error',failureMessage('Não foi possível reproduzir o áudio.','áudio',error));
     } finally {if(audioReader===reader)audioReader=null;try{reader.releaseLock();}catch{}}
   }
 
@@ -564,7 +579,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     if(!audioEnded||!audioBuffer||audioEnd===null||video.currentTime+audioSampleTime<audioEnd)return;
     if(audioBuffer.updating)return;
     try {silentFrom=indexAt(audioEnd);media.removeSourceBuffer(audioBuffer);audioBuffer=null;audioQueue=null;audioContinuous=false;void finishMedia(generation);}
-    catch {status('error','Não foi possível concluir o áudio.');}
+    catch(error) {status('error',failureMessage('Não foi possível concluir o áudio.','fim do áudio',error));}
   }
   /**
    * Ao cruzar uma emenda, promove a janela pronta e prepara somente a seguinte. Cursor fora de qualquer janela pronta e
@@ -586,7 +601,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     const mine=generation, start=seconds(window.first,session.rate);
     if(!audioContinuous && audioQueue && audioBuffer.buffered.length && audioBuffer.buffered.start(0)<start) {
       void audioQueue.retain(start,session.duration,()=>currentWindow===window).catch(error=>{
-        if(active(mine)&&error?.name!=='AbortError')status('error','Não foi possível liberar o áudio.');
+        if(active(mine)&&error?.name!=='AbortError')status('error',failureMessage('Não foi possível liberar o áudio.','buffer de áudio',error));
       });
     }
     prepareNext(window,generation);
@@ -602,7 +617,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     const ranges=audioBuffer.buffered, from=Math.max(0,t-AUDIO_KEEP_S), to=t+AUDIO_KEEP_S;
     if(from-ranges.start(0)<=RETAIN_MIN_SPAN_S && ranges.end(ranges.length-1)-to<=RETAIN_MIN_SPAN_S)return;
     void audioQueue.retain(from,to,()=>active(mine)).catch(error=>{
-      if(active(mine)&&error?.name!=='AbortError')status('error','Não foi possível liberar o áudio.');
+      if(active(mine)&&error?.name!=='AbortError')status('error',failureMessage('Não foi possível liberar o áudio.','buffer de áudio',error));
     });
   }
 
@@ -613,7 +628,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     const end=seconds(next?.end ?? window.end,session.rate);
     try {
       await videoQueue.retain(start,end,()=>currentWindow===window);
-    } catch(error) {if(active(mine)&&error?.name!=='AbortError')status('error','Não foi possível liberar o vídeo.');}
+    } catch(error) {if(active(mine)&&error?.name!=='AbortError')status('error',failureMessage('Não foi possível liberar o vídeo.','buffer de vídeo',error));}
   }
   video.addEventListener('timeupdate',finishAudioIfNeeded);
   video.addEventListener('timeupdate',onProgress);
@@ -705,8 +720,13 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
       onPreload(info.ranges.map(([first,end])=>({start:seconds(first,rate),end:seconds(end,rate)})),
         {ready:info.ready,total:info.total});
       const finished=measuring&&!info.measuring;
-      if(measuring!==info.measuring){measuring=info.measuring;onMeasuring(measuring);}
-      if(finished)void resumeAudio(mine);
+      const estimated=info.gain_provisional===true, started=estimated&&!provisional;
+      const regain=finished&&heardGain!==null&&info.audio_gain_db!==heardGain;
+      provisional=estimated;heardGain=estimated?info.audio_gain_db:(info.measuring?heardGain:null);
+      // S4: o andamento da medição chega a cada consulta enquanto ela roda, não só quando o estado muda.
+      if(measuring!==info.measuring){measuring=info.measuring;onMeasuring(measuring,info.measuring_progress??null,estimated);}
+      else if(measuring)onMeasuring(true,info.measuring_progress??null,estimated);
+      if(started||finished)void resumeAudio(mine,{regain});
     } catch(error) {
       if(!active(mine)||session?.lease!==lease||seq!==statusSeq)return;
       if(waitForVersion(error))return;
@@ -717,20 +737,21 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
   }
 
   /**
-   * A medicao do ganho terminou: o audio, que saiu mudo (204) durante ela, precisa entrar com o ganho certo. Um `SourceBuffer`
-   * de audio nao entra num `MediaSource` que ja recebeu video, entao reabre a reproducao na posicao atual, no mesmo vinculo e
-   * mantendo o play, como a busca para antes de um trecho silencioso faz (`seek`); nao recarrega a pagina e as janelas ja
-   * prontas vem do cache do servidor. Sem audio mudo (ja ha buffer) ou com o vinculo trocado nada acontece.
+   * O ganho do audio ficou disponivel (a estimativa chegou ou a medicao terminou): o audio, que saiu mudo (204) ate ali,
+   * precisa entrar com ele. Um `SourceBuffer` de audio nao entra num `MediaSource` que ja recebeu video, entao reabre a
+   * reproducao na posicao atual, no mesmo vinculo e mantendo o play, como a busca para antes de um trecho silencioso faz
+   * (`seek`); nao recarrega a pagina e as janelas ja prontas vem do cache do servidor. Sem audio mudo (ja ha buffer) ou com o
+   * vinculo trocado nada acontece, salvo `regain`: o audio tocava com a estimativa e o ganho final e outro, entao reabre.
    */
-  async function resumeAudio(mine) {
-    if(!session||!session.audio||audioBuffer||!active(mine)||versionOutdated||!openContext)return;
+  async function resumeAudio(mine,{regain=false}={}) {
+    if(!session||!session.audio||(audioBuffer&&!regain)||!active(mine)||versionOutdated||!openContext)return;
     const wasPlaying=!video.paused, at=video.currentTime, context=openContext;
     try {
       await open(context,at,{retainLease:true});
       if(wasPlaying)await play();
     } catch(error) {
       if(active(mine)&&error?.name!=='AbortError'&&!waitForVersion(error))
-        status('error','Não foi possível reproduzir o áudio.');
+        status('error',failureMessage('Não foi possível reproduzir o áudio.','reabertura do áudio',error));
     }
   }
 
@@ -758,6 +779,8 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     audioReader=null;audioContinuous=false;audioFeedStart=0;
     currentWindow=null;shownFrame=null;silentFrom=null;ready=[];prefetchedAt=new Map();versionOutdated=false;onRanges([]);onPreload([],null);
     if(measuring){measuring=false;onMeasuring(false);}
+    // A reabertura do mesmo vinculo (`retainLease`, a de `resumeAudio`) guarda o que ja se ouve; outra versao recomeca.
+    if(!retainLease){provisional=false;heardGain=null;}
     videoTurn=Promise.resolve();partial=null;windowSpan=0;cursorLoad=null;cursorFrame=0;
     if(oldReader) {try{await oldReader.cancel();}catch{}}
     if(old&&!retainLease) {try{await api.closeReview(old.lease);}catch{}}
@@ -830,7 +853,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     // Audio e video saem juntos (P21): o quadro so aparece com as duas trilhas, e o audio nao espera a janela de video.
     if(audioNeeded(target)) void startAudio(frame,mine).catch(error=>{
       if(active(mine)&&request===seekGeneration&&error?.name!=='AbortError'&&!waitForVersion(error))
-        status('error','Não foi possível reproduzir o áudio.');
+        status('error',failureMessage('Não foi possível reproduzir o áudio.','áudio da busca',error));
     });
     if(loading) currentWindow=await loadVideo(frame,mine,videoAbort.signal);
     else currentWindow=ready.find(item=>item.first<=frame&&frame<item.end) ?? currentWindow;

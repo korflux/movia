@@ -12,7 +12,7 @@ mudar e aprova. A versão final sai exatamente do plano aprovado, conferido por 
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-local-007808?logo=ffmpeg&logoColor=white)
 ![Windows e macOS](https://img.shields.io/badge/Windows%20%7C%20macOS-local-18C6B4)
-![CLI 2.8.0](https://img.shields.io/badge/CLI-2.8.0-3B2A8F)
+![CLI 2.12.0](https://img.shields.io/badge/CLI-2.12.0-3B2A8F)
 
 [Recursos](#recursos) · [Capturas](#capturas) · [Como funciona](#como-funciona) · [Começar](#começar) · [Licença](#licença)
 
@@ -167,7 +167,7 @@ Encontrou uma vulnerabilidade? Abra um [security advisory privado](../../securit
 
 ```powershell
 .venv\Scripts\python.exe -B -m unittest discover -s tests -v
-node --experimental-vm-modules --test tests/ui/review.test.mjs tests/ui/speed.test.mjs
+node --experimental-vm-modules --test tests/ui/review.test.mjs tests/ui/speed.test.mjs tests/ui/dom.test.mjs
 ```
 
 Os testes usam FFmpeg, servidor HTTP e Chrome reais; a suíte completa leva cerca de 25 minutos.

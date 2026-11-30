@@ -10,7 +10,8 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, NamedTuple
 
 try:
     import winreg
@@ -18,6 +19,7 @@ except ImportError:  # pragma: no cover - somente hosts sem a API do Windows
     winreg = None
 
 from .. import media
+from ..analysis.speech import read_speech
 from ..contracts import CliError, EXIT_CODES, reject_duplicate_json_keys
 from ..dependencies import is_regular_path, is_windows, resolve_executable
 from ..workdir import (
@@ -29,8 +31,21 @@ from ..workdir import (
     resolve_source_path,
 )
 from .canonical import canonical_json, canonical_sha256
+from .filters import FilterError, validate_filter_chain
+from .lut import CubeError, validate_cube_file
 from .schema import (
+    HDR_TONEMAP_DEFAULT,
     ASPECT_RATIOS,
+    BOX_FIELDS,
+    BOX_MODES,
+    DEFAULT_BOX_MODE,
+    BOX_OPACITY_MAX,
+    BOX_OPACITY_MIN,
+    BOX_PADDING_MAX,
+    BOX_PADDING_MIN,
+    DEFAULT_BOX_COLOR,
+    DEFAULT_BOX_OPACITY,
+    DEFAULT_BOX_PADDING_PX,
     CAPTIONS_FIELDS,
     CAPTION_ITEM_FIELDS,
     CAPTION_STYLE_FIELDS,
@@ -45,6 +60,17 @@ from .schema import (
     AUDIO_FIELDS,
     AUDIO_MODES,
     AUDIO_PROCESSING_FIELDS,
+    DUCKING_DEFAULTS,
+    DUCKING_FIELDS,
+    DUCKING_RANGES,
+    AUDIO_TRACK_FIELDS,
+    AUDIO_TRACK_GAIN_MAX_DB,
+    AUDIO_TRACK_GAIN_MIN_DB,
+    AUDIO_TRACK_ROLES,
+    GAIN_POINT_FIELDS,
+    MAX_AUDIO_TRACK_GAIN_POINTS,
+    MAX_AUDIO_TRACKS,
+    CUBE_EXTENSION,
     CUT_FIELDS,
     CUT_TYPES,
     DEFAULT_MAX_FULL_WIDTH,
@@ -64,6 +90,9 @@ from .schema import (
     LETTERBOX_ASPECT_RATIO,
     LETTERBOX_BAND_FRACTION,
     LIMITER_FIELDS,
+    LOOK_DEFAULTS,
+    LOOK_FIELDS,
+    LOOK_RANGES,
     MAX_CUT_DURATION_SECONDS,
     MAX_FULL_WIDTH_STEP,
     MAX_MAX_FULL_WIDTH,
@@ -367,11 +396,122 @@ def _resolve_plan_source(root: Path, raw_path: Any) -> Path:
         raise plan_error("Uma fonte do plano não é um arquivo local regular válido.") from error
 
 
-def _read_plan(target: Path | ResolvedPlan) -> tuple[Path, dict[str, Any]]:
-    """Lê exclusivamente o `plan.json` do plano e rejeita arquivo ausente, linkado ou excessivo.
+def _is_local_path_text(raw_path: Any) -> bool:
+    """Forma do texto de um caminho do plano (fonte, `.cube`): texto não vazio, até 4.096 caracteres, sem NUL nem URL."""
 
-    `target` é o plano resolvido (raiz ou `plans/<nome>/`) ou, por compatibilidade com a interface de
-    revisão, a raiz já validada do trabalho, de onde sai o `plan.json` da raiz.
+    return (
+        isinstance(raw_path, str)
+        and bool(raw_path.strip())
+        and len(raw_path) <= 4_096
+        and "\x00" not in raw_path
+        and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw_path)
+    )
+
+
+def _validate_cube_path_text(raw_path: Any, location: str) -> None:
+    """Forma do caminho de um `.cube` (`input_lut`, `look.path`): caminho local válido com extensão `.cube`.
+
+    Só texto, sem tocar o disco; a resolução e o conteúdo são de `_resolve_luts`. A mensagem nomeia o campo e não
+    repete o valor recebido.
+    """
+
+    if not _is_local_path_text(raw_path) or Path(raw_path).suffix.lower() != CUBE_EXTENSION:
+        raise plan_error(f"O campo {location} deve ser o caminho local de um arquivo .cube.")
+
+
+def _validate_look(value: Any, location: str) -> dict[str, Any]:
+    """Valida `segments[].video.look` e devolve `{path, intensity}` com o padrão de `intensity` aplicado.
+
+    `intensity` é número finito de `LOOK_RANGES` (booleano e texto são recusados); `path` é o texto de um `.cube`. Campo
+    desconhecido é recusado. O arquivo em si é resolvido e lido por `_resolve_luts`.
+    """
+
+    look = require_object(value, location)
+    reject_unknown_fields(look, LOOK_FIELDS, location)
+    _validate_cube_path_text(look.get("path"), f"{location}.path")
+    intensity = LOOK_DEFAULTS["intensity"]
+    if "intensity" in look:
+        intensity = _finite_number(look["intensity"], f"{location}.intensity")
+        minimum, maximum = LOOK_RANGES["intensity"]
+        if not minimum <= intensity <= maximum:
+            raise plan_error(f"O campo {location}.intensity deve estar entre {minimum:g} e {maximum:g}.")
+    return {"path": look["path"], "intensity": intensity}
+
+
+def _resolve_luts(root: Path, document: dict[str, Any]) -> dict[str, str]:
+    """Resolve e valida cada `.cube` do plano (`input_lut` das fontes e `look.path` dos segmentos), uma vez por caminho.
+
+    O caminho segue a regra das fontes (`_resolve_plan_source`: relativo confinado ao trabalho, absoluto só arquivo
+    regular, sem link nem reparse point) e o conteúdo a de `plan/lut.py`. Devolve `{caminho declarado: caminho
+    resolvido}`, privado como `_resolved_font_files`: o grafo lê o arquivo dali e o plano mantém o texto declarado. A
+    falha é `PLAN_INVALID` sem o caminho e sem o conteúdo do arquivo; nada é gravado.
+    """
+
+    declared = [source["input_lut"] for source in document["sources"] if "input_lut" in source]
+    declared += [segment["video"]["look"]["path"] for segment in document["segments"] if "look" in segment["video"]]
+    resolved: dict[str, str] = {}
+    for raw_path in declared:
+        if raw_path in resolved:
+            continue
+        try:
+            path = _resolve_plan_source(root, raw_path)
+        except CliError as error:
+            raise plan_error("Um arquivo .cube do plano não é um arquivo local regular válido.") from error
+        try:
+            validate_cube_file(path)
+        except CubeError as error:
+            raise plan_error(str(error)) from error
+        resolved[raw_path] = str(path)
+    return resolved
+
+
+def _color_is_active(document: dict[str, Any], source_records: list[dict[str, Any]]) -> bool:
+    """Regra única de cor ativa (phase 21): o plano tem `look`, ou usa fonte com `input_lut`, ou usa fonte em faixa cheia.
+
+    "Usa" é aparecer em um segmento ou em camada `type: "video"`; fonte declarada e não usada não ativa cor. Imagem e
+    áudio nunca ativam (a imagem JPEG é `yuvj420p`, mas fica no caminho da 2.13.0). Plano sem cor ativa mantém o grafo, o
+    comando e o `plan_sha256` da 2.13.0 byte a byte; a decisão de marcar a saída como BT.709/tv também sai daqui.
+    """
+
+    if any("look" in segment["video"] for segment in document["segments"]):
+        return True
+    used = {str(segment["video"]["source_id"]) for segment in document["segments"]}
+    used |= {str(layer["source_id"]) for layer in document["layers"] if layer.get("type") == "video"}
+    with_lut = {str(source["id"]) for source in document["sources"] if "input_lut" in source}
+    full_range = {str(record["id"]) for record in source_records if record.get("color_range") == "pc"}
+    # Fonte HDR com tone mapping (2.17.0) também ativa cor: a saída precisa da marca BT.709/tv.
+    tonemapped = {str(record["id"]) for record in source_records if record.get("tonemap")}
+    return bool(used & (with_lut | full_range | tonemapped))
+
+
+def _mark_tonemapped_sources(document: dict[str, Any], source_records: list[dict[str, Any]]) -> None:
+    """Põe `tonemap` no registro de cada fonte HDR de vídeo: verdadeiro com `profile.hdr_tonemap` ligado e sem `input_lut`.
+
+    Fonte com `input_lut` não recebe tone mapping porque a LUT de conversão do fabricante já leva o sinal ao espaço de
+    saída. O campo só existe nas fontes HDR, então o registro das demais é o de antes; ele alimenta `_color_is_active`,
+    `hdr_warnings` e o grafo (`render/ffmpeg_graph._color_sources`).
+    """
+
+    enabled = bool(document["profile"].get("hdr_tonemap", HDR_TONEMAP_DEFAULT))
+    with_lut = {str(source["id"]) for source in document["sources"] if "input_lut" in source}
+    for record in source_records:
+        if record.get("kind") == "video" and record.get("hdr"):
+            record["tonemap"] = enabled and str(record["id"]) not in with_lut
+
+
+def color_active(validation: dict[str, Any]) -> bool:
+    """Lê a regra única de cor ativa do resultado de `load_validated_plan`; ausente (resultado antigo) é sem cor."""
+
+    return bool(validation.get("_color_active", False))
+
+
+def read_plan_bytes(target: Path | ResolvedPlan) -> tuple[Path, bytes, dict[str, Any]]:
+    """Lê exclusivamente o `plan.json` do plano e devolve o caminho, os bytes lidos e o documento.
+
+    Rejeita arquivo ausente, linkado ou excessivo, texto que não é UTF-8, JSON inválido, chave repetida e constante não
+    finita. `target` é o plano resolvido (raiz ou `plans/<nome>/`) ou, por compatibilidade com a interface de revisão, a
+    raiz já validada do trabalho. Os bytes servem a quem precisa conferir que o arquivo não mudou (a edição da legenda na
+    revisão, P7); o documento vem desses mesmos bytes.
     """
 
     plan_path = target.plan if isinstance(target, ResolvedPlan) else target / "plan.json"
@@ -380,7 +520,10 @@ def _read_plan(target: Path | ResolvedPlan) -> tuple[Path, dict[str, Any]]:
     try:
         if plan_path.stat().st_size > MAX_PLAN_BYTES:
             raise plan_error("O plan.json excede o limite de tamanho permitido.")
-        raw = plan_path.read_text(encoding="utf-8")
+        content = plan_path.read_bytes()
+        if len(content) > MAX_PLAN_BYTES:
+            raise plan_error("O plan.json excede o limite de tamanho permitido.")
+        raw = content.decode("utf-8")
     except CliError:
         raise
     except (OSError, UnicodeError) as error:
@@ -395,7 +538,39 @@ def _read_plan(target: Path | ResolvedPlan) -> tuple[Path, dict[str, Any]]:
         raise plan_error("O plan.json não contém JSON válido.") from error
     if not isinstance(document, dict):
         raise plan_error("O plan.json deve conter um objeto JSON na raiz.")
+    return plan_path, content, document
+
+
+def _read_plan(target: Path | ResolvedPlan) -> tuple[Path, dict[str, Any]]:
+    """Lê exclusivamente o `plan.json` do plano (ver `read_plan_bytes`) e devolve o caminho e o documento."""
+
+    plan_path, _, document = read_plan_bytes(target)
     return plan_path, document
+
+
+def validate_document(plan: ResolvedPlan, document: dict[str, Any]) -> dict[str, Any]:
+    """Valida um documento de plano em memória como se fosse o `plan.json` de `plan`, com o mesmo resultado da leitura.
+
+    Fonte única da regra para quem monta um documento antes de publicá-lo (a edição da legenda na revisão, P7): a mesma
+    validação de `load_validated_plan`, inclusive das fontes, sem ler o arquivo.
+    """
+
+    return _validate_loaded_plan(plan.root, plan.plan, document, plan.relative_plan_path)
+
+
+def _validate_filter(container: dict[str, Any], kind: str, location: str) -> None:
+    """Confere o filtro FFmpeg livre (`filter`) de um objeto do plano, quando declarado (PLAN-03, `plan/filters.py`).
+
+    A recusa vira `PLAN_INVALID` com o caminho do campo e o motivo de `FilterError`, que nunca repete o texto recebido
+    além do nome do filtro ou da opção. O grafo lê o texto do próprio documento; aqui só se decide se ele pode entrar.
+    """
+
+    if "filter" not in container:
+        return
+    try:
+        validate_filter_chain(container["filter"], kind)
+    except FilterError as error:
+        raise plan_error(f"{location}.filter: {error}") from error
 
 
 def _validate_profile(value: Any) -> tuple[str, int | None, bool]:
@@ -414,6 +589,9 @@ def _validate_profile(value: Any) -> tuple[str, int | None, bool]:
     if not isinstance(aspect_ratio, str) or aspect_ratio not in ASPECT_RATIOS:
         raise plan_error("O perfil de saída deve usar aspect_ratio 16:9, 9:16, 1:1 ou 4:5.")
     _validate_grain_and_vignette(profile)
+    _validate_filter(profile, "video", "profile")
+    if "hdr_tonemap" in profile and not isinstance(profile["hdr_tonemap"], bool):
+        raise plan_error("O campo profile.hdr_tonemap deve ser booleano.")
     if aspect_ratio != LANDSCAPE_ASPECT_RATIO:
         if "max_full_width" in profile:
             raise plan_error("O campo profile.max_full_width só é aceito com aspect_ratio 16:9.")
@@ -583,14 +761,12 @@ def _validate_source_structure(value: Any) -> None:
             raise plan_error("Cada fonte deve ter um ID seguro e único.")
         if not isinstance(kind, str) or kind not in SOURCE_KINDS:
             raise plan_error("Cada fonte deve ter um ID único e um tipo suportado.")
-        if (
-            not isinstance(raw_path, str)
-            or not raw_path.strip()
-            or len(raw_path) > 4_096
-            or "\x00" in raw_path
-            or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw_path)
-        ):
+        if not _is_local_path_text(raw_path):
             raise plan_error("Toda fonte do plano deve apontar para um arquivo local válido.")
+        if "input_lut" in source:
+            if kind != "video":
+                raise plan_error("O campo sources[].input_lut só é aceito em fonte de vídeo.")
+            _validate_cube_path_text(source["input_lut"], "sources[].input_lut")
     ids = [str(source["id"]) for source in sources]
     if len(ids) != len(set(ids)):
         raise plan_error("Cada fonte deve ter um ID único e um tipo suportado.")
@@ -709,12 +885,18 @@ def _validate_segment_structure(value: Any) -> None:
             _validate_motion(video["motion"], "segments[].video.motion")
         if "reframe" in video:
             _validate_reframe(video, "segments[].video")
+        if "look" in video:
+            _validate_look(video["look"], "segments[].video.look")
+        _validate_filter(video, "video", "segments[].video")
 
         audio = require_object(segment.get("audio"), "segments[].audio")
         reject_unknown_fields(audio, AUDIO_FIELDS, "segments[].audio")
         mode = audio.get("mode")
         if not isinstance(mode, str) or mode not in AUDIO_MODES:
             raise plan_error("O modo de áudio do segmento não é suportado.")
+        if mode == "mute" and "filter" in audio:
+            raise plan_error("segments[].audio.filter: um segmento mute não tem áudio para filtrar.")
+        _validate_filter(audio, "audio", "segments[].audio")
         tracks = require_array(audio.get("tracks"), "segments[].audio.tracks")
         for track_value in tracks:
             track = require_object(track_value, "segments[].audio.tracks[]")
@@ -748,13 +930,18 @@ def _validate_cuts_structure(value: Any) -> list[dict[str, Any]]:
         duration = _finite_number(cut.get("duration_s"), "cuts[].duration_s")
         if not 0 < duration <= MAX_CUT_DURATION_SECONDS:
             raise plan_error("A duração do corte deve estar entre zero e trinta segundos.")
-        normalized.append(
-            {
-                "after_segment": after_segment,
-                "type": cut_type,
-                "duration_s": _rounded(duration),
-            }
-        )
+        normalized_cut = {
+            "after_segment": after_segment,
+            "type": cut_type,
+            "duration_s": _rounded(duration),
+        }
+        if "crossfade" in cut:
+            if not isinstance(cut["crossfade"], bool):
+                raise plan_error("O campo cuts[].crossfade deve ser booleano.")
+            if cut["crossfade"]:
+                # Só o `true` segue adiante: `false` e ausente são o mesmo corte para o grafo e para a timeline.
+                normalized_cut["crossfade"] = True
+        normalized.append(normalized_cut)
     return normalized
 
 
@@ -787,7 +974,7 @@ def _validate_layer_geometry(layer: dict[str, Any], location: str) -> None:
 def _validate_style_object(
     value: Any, location: str, allowed: frozenset[str], required: frozenset[str]
 ) -> dict[str, Any]:
-    """Abre um objeto de estilo (`shadow` ou `outline`): tipo, allowlist e campos obrigatórios.
+    """Abre um objeto de estilo (`shadow`, `outline` ou `box`): tipo, allowlist e campos obrigatórios.
 
     `null` e qualquer valor fora de objeto são recusados (não existe "ausente" por `null`); a
     ausência do campo inteiro é tratada por quem chama. A ordem dos obrigatórios é alfabética para
@@ -823,10 +1010,11 @@ def _style_color(style: dict[str, Any], location: str, default: str) -> str:
 
 
 def _validate_text_style(layer: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Valida e normaliza `shadow` e `outline` de uma camada de texto, sem tocar em mídia.
+    """Valida e normaliza `shadow`, `outline` e `box` de uma camada de texto, sem tocar em mídia.
 
     Devolve só os estilos declarados, já com os padrões aplicados (`color` preto e `opacity` 0.5 na
-    sombra, `color` preto no contorno) e a opacidade arredondada como os demais números do plano.
+    sombra, `color` preto no contorno, `color` preto, `opacity` 1 e `padding_px` 10 na caixa) e a
+    opacidade arredondada como os demais números do plano. `box: {}` é válido (todos os campos têm padrão).
     Os valores em pixels são os da largura da full; o grafo os escala na preview. O plano canônico
     e o hash continuam sendo os do documento escrito pelo operador, como no `reframe`.
     """
@@ -859,6 +1047,28 @@ def _validate_text_style(layer: dict[str, Any]) -> dict[str, dict[str, Any]]:
             "width_px": _style_integer(outline, "width_px", location, OUTLINE_WIDTH_MIN, OUTLINE_WIDTH_MAX),
             "color": _style_color(outline, location, DEFAULT_OUTLINE_COLOR),
         }
+    if "box" in layer:
+        location = "layers[].box"
+        box = _validate_style_object(layer["box"], location, BOX_FIELDS, frozenset())
+        opacity = _finite_number(box.get("opacity", DEFAULT_BOX_OPACITY), f"{location}.opacity")
+        if not BOX_OPACITY_MIN <= opacity <= BOX_OPACITY_MAX:
+            raise plan_error(
+                f"O campo {location}.opacity deve estar entre {BOX_OPACITY_MIN:g} e {BOX_OPACITY_MAX:g}."
+            )
+        if "padding_px" in box:
+            padding = _style_integer(box, "padding_px", location, BOX_PADDING_MIN, BOX_PADDING_MAX)
+        else:
+            padding = DEFAULT_BOX_PADDING_PX
+        mode = box.get("mode", DEFAULT_BOX_MODE)
+        if not isinstance(mode, str) or mode not in BOX_MODES:
+            raise plan_error(f"O campo {location}.mode deve ser {' ou '.join(BOX_MODES)}.")
+        normalized["box"] = {
+            "color": _style_color(box, location, DEFAULT_BOX_COLOR),
+            "opacity": _rounded(opacity),
+            "padding_px": padding,
+            # Só aparece quando declarado: a caixa de bloco (o padrão) fica com o estilo normalizado de antes.
+            **({"mode": mode} if "mode" in box else {}),
+        }
     return normalized
 
 
@@ -866,7 +1076,7 @@ def _validate_layers_structure(value: Any) -> tuple[list[dict[str, Any]], dict[i
     """Valida camadas v2, inclusive texto em coordenadas livres, sem consultar mídia.
 
     Devolve as camadas como escritas e, por índice de `layers[]`, o estilo normalizado
-    (`shadow`/`outline`) das camadas de texto que o declaram; o grafo lê esse mapa em vez de
+    (`shadow`/`outline`/`box`) das camadas de texto que o declaram; o grafo lê esse mapa em vez de
     reaplicar os padrões.
     """
 
@@ -978,6 +1188,92 @@ def _validate_captions_structure(value: Any, aspect_ratio: str, letterbox: bool 
     return {"style": normalized_style, "items": items}
 
 
+class _Placement(NamedTuple):
+    """Onde uma faixa de áudio da fonte soa na timeline: janela `[timeline_start_s, timeline_end_s]` lendo a fonte de
+    `in_s` a `out_s`; com `loop` o recorte `[in_s, out_s]` se repete até o fim da janela."""
+
+    timeline_start_s: float
+    timeline_end_s: float
+    in_s: float
+    out_s: float
+    loop: bool
+
+
+MAX_DUCKING_SPEECH_RUNS = 20_000
+"""Teto de fragmentos de fala de uma fonte em tempo de timeline: uma fonte de 1 h tem no máximo cerca de 12.000 pausas de
+0,3 s, então o teto só barra a expansão de um `loop` curto sobre uma timeline longa (memória e expressão do grafo)."""
+
+
+def _segment_placements(
+    segments: list[dict[str, Any]], timeline_segments: list[dict[str, Any]]
+) -> dict[str, list[_Placement]]:
+    """Faixas de áudio dos segmentos (`keep`, `replace` e `mix`) por fonte, com a janela de áudio de cada segmento.
+
+    O render só ouve `audio_duration_s` do grupo (J e L já estão nas janelas validadas); segmento `mute` não tem faixas.
+    """
+
+    placements: dict[str, list[_Placement]] = {}
+    for segment, timeline in zip(segments, timeline_segments, strict=True):
+        start = float(timeline["audio_start_s"])
+        end = start + float(timeline["audio_duration_s"])
+        for track in segment["audio"]["tracks"]:
+            placements.setdefault(track["source_id"], []).append(
+                _Placement(start, end, float(track["in_s"]), float(track["out_s"]), bool(track.get("loop", False)))
+            )
+    return placements
+
+
+def _source_to_timeline(
+    placements: Iterable[_Placement], intervals: Iterable[tuple[float, float]], *, include_loops: bool
+) -> list[tuple[float, float]]:
+    """Mapa único de intervalos DA FONTE para a timeline, pelas faixas que a tocam (legendas e fala do ducking).
+
+    Cada intervalo é cortado ao que a faixa lê (`in_s` até o que cabe na janela de áudio) e deslocado para a janela. Com
+    `include_loops` a faixa em `loop` repete o recorte `[in_s, out_s]` até o fim da janela (período `out_s - in_s`), e cada
+    repetição é mapeada como a faixa simples; sem ele a faixa em `loop` é ignorada (as legendas não a tratam como fala). A
+    expansão que passa de `MAX_DUCKING_SPEECH_RUNS` fragmentos (por fonte, antes da união) é `PLAN_INVALID`.
+    """
+
+    fragments: list[tuple[float, float]] = []
+    intervals = list(intervals)
+    for placement in placements:
+        if placement.loop and not include_loops:
+            continue
+        if placement.loop:
+            # Só os intervalos dentro do recorte repetem; sem nenhum, um período minúsculo não vira laço inútil.
+            relevant = [item for item in intervals if item[1] > placement.in_s and item[0] < placement.out_s]
+            period = placement.out_s - placement.in_s
+            window = placement.timeline_end_s - placement.timeline_start_s
+            repetitions = max(1, math.ceil(window / period - 1e-9)) if relevant else 0
+        else:
+            relevant, period, repetitions = intervals, 0.0, 1
+        for repetition in range(repetitions):
+            base = placement.timeline_start_s + repetition * period
+            for interval_start, interval_end in relevant:
+                start = max(interval_start, placement.in_s)
+                end = min(interval_end, placement.in_s + (placement.timeline_end_s - base))
+                if placement.loop:
+                    end = min(end, placement.out_s)
+                if end > start:
+                    offset = base - placement.in_s
+                    fragments.append((start + offset, end + offset))
+                    if len(fragments) > MAX_DUCKING_SPEECH_RUNS:
+                        raise plan_error("A fala detectada excede o limite de trechos do ducking.")
+    return fragments
+
+
+def _union_intervals(fragments: Iterable[tuple[float, float]]) -> list[list[float]]:
+    """Une fragmentos que se tocam ou se sobrepõem, em ordem. O epsilon só absorve arredondamento binário."""
+
+    merged: list[list[float]] = []
+    for start, end in sorted(fragments):
+        if merged and start <= merged[-1][1] + 1e-12:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
 def _map_captions(
     captions: dict[str, Any], source_map: dict[str, dict[str, Any]],
     segments: list[dict[str, Any]], timeline_segments: list[dict[str, Any]],
@@ -1009,27 +1305,16 @@ def _map_captions(
             if end > latest_end:
                 latest_end, latest_index = end, index
 
+    placements = _segment_placements(segments, timeline_segments)
     occurrences: list[dict[str, Any]] = []
     unplaced: list[int] = []
     for index, item in enumerate(items, 1):
-        fragments: list[tuple[float, float]] = []
-        for segment, timeline in zip(segments, timeline_segments, strict=True):
-            for track in segment["audio"]["tracks"]:
-                if track["source_id"] != item["source_id"] or track.get("loop", False):
-                    continue
-                source_start = float(track["in_s"])
-                start = max(float(item["in_s"]), source_start)
-                end = min(float(item["out_s"]), source_start + float(timeline["audio_duration_s"]))
-                if end > start:
-                    offset = float(timeline["audio_start_s"]) - source_start
-                    fragments.append((start + offset, end + offset))
-        merged: list[list[float]] = []
-        # Epsilon só absorve arredondamento binário: não preenche a tolerância de 1 ms.
-        for start, end in sorted(fragments):
-            if merged and start <= merged[-1][1] + 1e-12:
-                merged[-1][1] = max(merged[-1][1], end)
-            else:
-                merged.append([start, end])
+        # Loops não representam fala (`include_loops=False`); a união precede o mínimo legível.
+        merged = _union_intervals(
+            _source_to_timeline(
+                placements.get(item["source_id"], ()), [(float(item["in_s"]), float(item["out_s"]))], include_loops=False
+            )
+        )
         placed = [
             {"item": index, "start_s": _rounded(start), "end_s": _rounded(end)}
             for start, end in merged
@@ -1091,14 +1376,21 @@ def _inspect_sources(root: Path, value: Any) -> tuple[dict[str, dict[str, Any]],
         metadata = by_path.get(path)
         if metadata is None:
             try:
+                # Fonte de vídeo pode ser ProRes 4444 com alfa (MEDIA-02); o uso fica restrito à camada de
+                # vídeo por `_validate_video`, que recusa a fonte com alfa como vídeo-base de segmento.
                 metadata = media.inspect_source(
                     path, require_audio=False, require_video=False,
                     **({"allow_image": True} if kind == "image" else {}),
+                    **({"allow_alpha_layer": True} if kind == "video" else {}),
                 )
             except CliError as error:
                 if error.code == "DEPENDENCY_MISSING":
                     raise
-                raise plan_error("Uma fonte do plano não possui formato ou metadados compatíveis.") from error
+                # O `source_id` já passou por `is_source_id`, então pode ir na mensagem sem expor caminho nem metadado.
+                raise plan_error(
+                    f"A fonte {source_id} não possui formato ou metadados compatíveis; "
+                    "converta-a com source normalize."
+                ) from error
             by_path[path] = metadata
         if kind == "video" and (metadata.video_codec is None or metadata.duration_seconds is None):
             raise plan_error("Uma fonte declarada como vídeo precisa conter vídeo compatível.")
@@ -1126,6 +1418,26 @@ def _inspect_sources(root: Path, value: Any) -> tuple[dict[str, dict[str, Any]],
                 else None
             ),
         }
+        # Só aparece quando verdadeiro, para o registro das fontes sem alfa continuar o mesmo de antes.
+        if metadata.video_alpha:
+            record["video_alpha"] = True
+        # Idem para a rotação de exibição, informativa: só aparece numa fonte girada, cujas dimensões já são as exibidas.
+        if metadata.rotation:
+            record["rotation"] = metadata.rotation
+        # Idem para a taxa variável provável, que alimenta `vfr_warnings`.
+        if metadata.variable_frame_rate:
+            record["variable_frame_rate"] = True
+        if kind == "video":
+            # Cor marcada no arquivo (phase 21), só nas fontes de vídeo: imagem e áudio não ativam cor. `null` é "sem
+            # marcação" (tratada como BT.709); `hdr` e `dolby_vision` alimentam `hdr_warnings`.
+            record.update(
+                color_space=metadata.color_space,
+                color_transfer=metadata.color_transfer,
+                color_primaries=metadata.color_primaries,
+                color_range=metadata.color_range,
+                hdr=metadata.hdr,
+                dolby_vision=metadata.dolby_vision,
+            )
         by_id[source_id] = {"definition": source, "metadata": metadata, "record": record}
         output.append(record)
     return by_id, output
@@ -1145,6 +1457,8 @@ def _validate_video(
         video = {**video, "motion": _validate_motion(video["motion"], f"{location}.motion")}
     if "reframe" in video:
         video = {**video, "reframe": _validate_reframe(video, location)}
+    if "look" in video:
+        video = {**video, "look": _validate_look(video["look"], f"{location}.look")}
     source_id = video.get("source_id")
     if (
         not isinstance(source_id, str)
@@ -1154,6 +1468,8 @@ def _validate_video(
     ):
         raise plan_error("Cada segmento deve referenciar uma fonte de vídeo válida.")
     source = source_map[source_id]["metadata"]
+    if source.video_alpha:
+        raise plan_error("Vídeo com transparência só pode ser usado em camada de vídeo, não como vídeo do segmento.")
     start = _finite_number(video.get("in_s"), f"{location}.in_s")
     end = _finite_number(video.get("out_s"), f"{location}.out_s")
     fit = video.get("fit")
@@ -1195,7 +1511,7 @@ def _validate_track(
     loop = track.get("loop", False)
     if start < 0 or end <= start or end > source.duration_seconds + ASPECT_TOLERANCE:
         raise plan_error("O intervalo de áudio está fora da duração da fonte.")
-    if not -60 <= gain <= 12:
+    if not AUDIO_TRACK_GAIN_MIN_DB <= gain <= AUDIO_TRACK_GAIN_MAX_DB:
         raise plan_error("O ganho de cada faixa deve estar entre -60 e +12 dB.")
     if not isinstance(loop, bool):
         raise plan_error("O campo loop da faixa deve ser booleano.")
@@ -1294,7 +1610,9 @@ def _validate_segments(
 ) -> tuple[list[dict[str, Any]], float]:
     """Valida a timeline visual e depois aplica as janelas globais de áudio dos cortes.
 
-    `aspect_ratio` é a proporção do perfil, contra a qual `fit: "preserve"` compara cada fonte.
+    `aspect_ratio` é a proporção do perfil, contra a qual `fit: "preserve"` compara cada fonte. Cada segmento ao lado de um
+    corte com `crossfade` traz `crossfade_in_s` (o seguinte) ou `crossfade_out_s` (o anterior), com a duração do corte;
+    sem crossfade as chaves não existem e a timeline é a da 2.9.0.
     """
 
     segments = require_array(value, "segments")
@@ -1326,6 +1644,11 @@ def _validate_segments(
         timeline_end += duration
 
     audio_windows = _resolve_audio_windows(cuts, visual_segments)
+    # Crossfade (phase 18): a sobreposição de um corte J ou L tem exatamente `duration_s` (`_resolve_audio_windows`) e
+    # termina no fim da janela de áudio do segmento anterior e começa no início da janela do seguinte, nos dois tipos
+    # de corte. Por isso o fade-out cobre os últimos `d` do anterior e o fade-in os primeiros `d` do seguinte.
+    crossfade_out = {int(cut["after_segment"]): float(cut["duration_s"]) for cut in cuts if cut.get("crossfade")}
+    crossfade_in = {int(cut["after_segment"]) + 1: float(cut["duration_s"]) for cut in cuts if cut.get("crossfade")}
     timeline_segments: list[dict[str, Any]] = []
     for visual_segment, (audio_start, audio_end) in zip(
         visual_segments,
@@ -1354,12 +1677,117 @@ def _validate_segments(
             "audio_mode": audio["mode"],
             "audio_source_ids": [track["source_id"] for track in tracks],
         }
+        if visual_segment["index"] in crossfade_in:
+            timeline_segment["crossfade_in_s"] = crossfade_in[visual_segment["index"]]
+        if visual_segment["index"] in crossfade_out:
+            timeline_segment["crossfade_out_s"] = crossfade_out[visual_segment["index"]]
         if "motion" in video:
             timeline_segment["motion"] = video["motion"]
         if "reframe" in video:
             timeline_segment["reframe"] = video["reframe"]
+        if "look" in video:
+            timeline_segment["look"] = video["look"]
         timeline_segments.append(timeline_segment)
     return timeline_segments, _rounded(timeline_end)
+
+
+def _validate_audio_tracks(
+    value: Any,
+    source_map: dict[str, dict[str, Any]],
+    timeline_duration: float,
+) -> list[dict[str, Any]]:
+    """Valida `audio_tracks[]` (phase 17) e devolve cada trilha normalizada, com os padrões aplicados.
+
+    Roda depois da timeline porque `end_s` é limitado pela duração dela. Cada trilha tem posição própria
+    (`start_s` e `end_s` na timeline), independente dos segmentos; `in_s` é o início na fonte, e `fade_in_s`,
+    `fade_out_s` e `gain_points[].t_s` contam do início da trilha. A fonte segue a regra das faixas de segmento
+    (qualquer fonte declarada com áudio compatível). Sem `loop`, a fonte precisa cobrir `in_s + duração`; com `loop`
+    ela é repetida a partir de `in_s`.
+
+    O item normalizado traz todos os campos (padrões: `in_s` 0, `gain_db` 0, `loop` false, fades 0, `gain_points`
+    vazia) e `out_s`, o fim da leitura da fonte, que o grafo usa como o `out_s` das faixas de segmento: `in_s + duração`
+    sem `loop` e a duração da fonte com `loop`. Mensagens fixas, sem ecoar valor do plano.
+    """
+
+    items = require_array(value, "audio_tracks")
+    if len(items) > MAX_AUDIO_TRACKS:
+        raise plan_error("O plano excede o limite de trilhas de áudio permitido.")
+    tracks: list[dict[str, Any]] = []
+    for item in items:
+        location = "audio_tracks[]"
+        track = require_object(item, location)
+        reject_unknown_fields(track, AUDIO_TRACK_FIELDS, location)
+        role = track.get("role")
+        if not isinstance(role, str) or role not in AUDIO_TRACK_ROLES:
+            raise plan_error("Cada trilha de áudio deve declarar role voice, music ou effect.")
+        source_id = track.get("source_id")
+        if (
+            not isinstance(source_id, str)
+            or source_id not in source_map
+            or source_map[source_id]["metadata"].audio_codec is None
+        ):
+            raise plan_error("Cada trilha de áudio deve referenciar uma fonte com áudio compatível.")
+        source_duration = source_map[source_id]["metadata"].duration_seconds
+        start = _finite_number(track.get("start_s"), f"{location}.start_s")
+        end = _finite_number(track.get("end_s"), f"{location}.end_s")
+        in_s = _finite_number(track.get("in_s", 0), f"{location}.in_s")
+        gain = _finite_number(track.get("gain_db", 0), f"{location}.gain_db")
+        fade_in = _finite_number(track.get("fade_in_s", 0), f"{location}.fade_in_s")
+        fade_out = _finite_number(track.get("fade_out_s", 0), f"{location}.fade_out_s")
+        loop = track.get("loop", False)
+        if not isinstance(loop, bool):
+            raise plan_error("O campo loop da trilha de áudio deve ser booleano.")
+        if start < 0 or end <= start or end > timeline_duration + ASPECT_TOLERANCE:
+            raise plan_error("O intervalo da trilha de áudio está fora da timeline.")
+        duration = end - start
+        if in_s < 0 or source_duration is None or in_s >= source_duration:
+            raise plan_error("O início da trilha de áudio está fora da duração da fonte.")
+        if not loop and in_s + duration > source_duration + ASPECT_TOLERANCE:
+            raise plan_error("A fonte da trilha de áudio não cobre a duração da trilha.")
+        if not AUDIO_TRACK_GAIN_MIN_DB <= gain <= AUDIO_TRACK_GAIN_MAX_DB:
+            raise plan_error("O ganho de cada trilha de áudio deve estar entre -60 e +12 dB.")
+        if fade_in < 0 or fade_out < 0 or fade_in + fade_out > duration + ASPECT_TOLERANCE:
+            raise plan_error("Os fades da trilha de áudio devem somar no máximo a duração da trilha.")
+        points = _validate_gain_points(track.get("gain_points", []), duration)
+        tracks.append(
+            {
+                "source_id": source_id,
+                "role": role,
+                "start_s": start,
+                "end_s": end,
+                "in_s": in_s,
+                "out_s": _rounded(source_duration if loop else in_s + duration),
+                "gain_db": gain,
+                "loop": loop,
+                "fade_in_s": fade_in,
+                "fade_out_s": fade_out,
+                "gain_points": points,
+            }
+        )
+    return tracks
+
+
+def _validate_gain_points(value: Any, track_duration: float) -> list[dict[str, float]]:
+    """Valida os pontos de ganho de uma trilha: até 64, `t_s` estritamente crescente dentro da trilha e ganho em faixa."""
+
+    items = require_array(value, "audio_tracks[].gain_points")
+    if len(items) > MAX_AUDIO_TRACK_GAIN_POINTS:
+        raise plan_error("A trilha de áudio excede o limite de pontos de ganho permitido.")
+    points: list[dict[str, float]] = []
+    for item in items:
+        location = "audio_tracks[].gain_points[]"
+        point = require_object(item, location)
+        reject_unknown_fields(point, GAIN_POINT_FIELDS, location)
+        t_s = _finite_number(point.get("t_s"), f"{location}.t_s")
+        gain = _finite_number(point.get("gain_db"), f"{location}.gain_db")
+        if t_s < 0 or t_s > track_duration + ASPECT_TOLERANCE:
+            raise plan_error("Cada ponto de ganho deve estar dentro da duração da trilha de áudio.")
+        if points and t_s <= points[-1]["t_s"]:
+            raise plan_error("Os pontos de ganho devem estar em ordem estritamente crescente de t_s.")
+        if not AUDIO_TRACK_GAIN_MIN_DB <= gain <= AUDIO_TRACK_GAIN_MAX_DB:
+            raise plan_error("O ganho de cada ponto deve estar entre -60 e +12 dB.")
+        points.append({"t_s": t_s, "gain_db": gain})
+    return points
 
 
 def _validate_layer_intervals(
@@ -1388,19 +1816,40 @@ def _validate_layer_intervals(
                 raise plan_error("A duração da camada de vídeo deve coincidir com seu intervalo na timeline.")
 
 
+def _validate_ducking(value: Any) -> dict[str, float] | bool:
+    """Valida `audio_processing.ducking`: `false` (sem ducking, o plano da 2.11.0) ou o objeto com os três campos opcionais.
+
+    Devolve `False` ou o objeto com os padrões aplicados (`DUCKING_DEFAULTS`), que é o que o envelope mostra e o grafo
+    lê. `true` e qualquer tipo fora de `false` ou objeto (texto, número, `null`) são recusados, sem ecoar o valor.
+    """
+
+    if value is False:
+        return False
+    if not isinstance(value, dict):
+        raise plan_error("O campo audio_processing.ducking deve ser false ou um objeto com os campos do ducking.")
+    reject_unknown_fields(value, DUCKING_FIELDS, "audio_processing.ducking")
+    ducking: dict[str, float] = {}
+    for name, default in DUCKING_DEFAULTS.items():
+        number = default if name not in value else _finite_number(value[name], f"audio_processing.ducking.{name}")
+        minimum, maximum = DUCKING_RANGES[name]
+        if not minimum <= number <= maximum:
+            raise plan_error(f"O campo audio_processing.ducking.{name} deve estar entre {minimum:g} e {maximum:g}.")
+        ducking[name] = float(number)
+    return ducking
+
+
 def _validate_audio_processing(value: Any) -> dict[str, Any]:
-    """Valida normalização, limiter e a rejeição explícita de ducking automático."""
+    """Valida normalização, limiter e o ducking da música sob a fala (`_validate_ducking`, phase 19)."""
 
     if value is None:
         return DEFAULT_AUDIO_PROCESSING
     processing = require_object(value, "audio_processing")
     reject_unknown_fields(processing, AUDIO_PROCESSING_FIELDS, "audio_processing")
     normalize = processing.get("normalize_loudness", False)
-    ducking = processing.get("ducking", False)
-    if not isinstance(normalize, bool) or not isinstance(ducking, bool):
-        raise plan_error("As opções de processamento de áudio devem ser booleanas.")
-    if ducking:
-        raise plan_error("Ducking automático não faz parte do contrato do MVP.")
+    if not isinstance(normalize, bool):
+        raise plan_error("A opção normalize_loudness deve ser booleana.")
+    ducking = _validate_ducking(processing.get("ducking", False))
+    _validate_filter(processing, "audio", "audio_processing")
     target = _finite_number(processing.get("target_lufs", -16), "audio_processing.target_lufs")
     if not -70 <= target <= 0:
         raise plan_error("O alvo de loudness deve estar entre -70 e 0 LUFS.")
@@ -1416,7 +1865,9 @@ def _validate_audio_processing(value: Any) -> dict[str, Any]:
         "normalize_loudness": normalize,
         "target_lufs": target,
         "limiter": {"enabled": limiter.get("enabled", False), "ceiling_dbfs": ceiling},
-        "ducking": False,
+        "ducking": ducking,
+        # Só aparece quando declarado, para o resultado dos planos sem filtro continuar o de antes.
+        **({"filter": processing["filter"].strip()} if "filter" in processing else {}),
     }
 
 
@@ -1448,7 +1899,9 @@ def _validate_loaded_plan(
     )
     font_layers = layer_definitions + ([{"type": "text", **captions["style"]}] if captions else [])
     resolved_font_files = _resolve_layer_fonts(font_layers)
+    resolved_lut_files = _resolve_luts(root, document)
     source_map, source_records = _inspect_sources(root, document.get("sources"))
+    _mark_tonemapped_sources(document, source_records)
     timeline_segments, timeline_duration = _validate_segments(
         document.get("segments"),
         source_map,
@@ -1456,6 +1909,10 @@ def _validate_loaded_plan(
         aspect_ratio,
     )
     _validate_layer_intervals(layer_definitions, timeline_duration, source_map)
+    audio_tracks = (
+        _validate_audio_tracks(document["audio_tracks"], source_map, timeline_duration)
+        if "audio_tracks" in document else []
+    )
     profile = _calculated_profile(aspect_ratio, max_full_width, source_records, timeline_segments)
     if letterbox and (crossings := _letterbox_warnings(layer_definitions, captions)):
         # Aditivo: ausente quando nenhuma caixa cruza a borda de uma faixa (como `unreadable_plans`).
@@ -1479,6 +1936,10 @@ def _validate_loaded_plan(
             for key, item in source_map.items()
         },
         "_resolved_font_files": resolved_font_files,
+        # `.cube` resolvidos (`{caminho declarado: caminho absoluto}`) e a regra única de cor ativa (phase 21), privados
+        # como o caminho de fonte; lidos pelo grafo, pela aprovação e pelo cache via `color_active`.
+        "_resolved_lut_files": resolved_lut_files,
+        "_color_active": _color_is_active(document, source_records),
         # Estilo normalizado (`shadow`/`outline`) por índice de `layers[]`, lido pelo grafo; privado
         # como o caminho de fonte: o envelope público lista só `layer_count`.
         "_text_styles": text_styles,
@@ -1487,6 +1948,11 @@ def _validate_loaded_plan(
             "segments": timeline_segments,
         },
     }
+
+    if audio_tracks:
+        # Aditivo (contrato da 2.2.1): a chave só existe quando o plano declara trilhas; plano sem elas devolve as
+        # mesmas chaves de antes. Lida pelo grafo (`render/ffmpeg_graph.py`) e entra no `plan_sha256` pelo documento.
+        result["audio_tracks"] = audio_tracks
 
     if captions is not None:
         mapped = _map_captions(captions, source_map, document["segments"], timeline_segments)
@@ -1507,6 +1973,42 @@ def load_validated_plan(workdir: str | Path | ResolvedPlan) -> tuple[dict[str, A
     plan = as_resolved_plan(workdir)
     plan_path, document = _read_plan(plan)
     return document, _validate_loaded_plan(plan.root, plan_path, document, plan.relative_plan_path)
+
+
+def attach_ducking_speech(root: Path, document: dict[str, Any], validation: dict[str, Any]) -> dict[str, Any]:
+    """Com ducking ligado, lê a análise de silêncio das fontes de voz e põe a fala em tempo de timeline na validação.
+
+    Só preview, full e a revisão chamam isto (`plan validate` e `approve` nunca leem a análise: o plano é válido sem ela).
+    Sem `audio_processing.ducking` devolve a validação intacta, e o grafo e o hash são os da 2.11.0. Com ele, a fala fica
+    em `validation["_ducking_speech"]`, chave privada como `_captions`: lista de `(início_s, fim_s)` em tempo da timeline,
+    ordenada e unida (J e L já estão nas janelas de áudio). Mutação da validação recebida, que também é devolvida.
+
+    Voz é toda fonte lida pelos segmentos não `mute` (`keep`, `replace`, `mix`) e pelas trilhas `audio_tracks` com
+    `role: voice`; a fala de cada uma é o complemento do silêncio da análise (`speech.read_speech`) levado à timeline pelo
+    mapa das legendas (`_source_to_timeline`), com a diferença de que faixa em `loop` conta e repete o recorte. Fonte de voz
+    sem análise é `ANALYSIS_REQUIRED` e análise de outro tamanho ou duração é `ANALYSIS_STALE`, antes de qualquer gravação
+    do chamador. `root` é a raiz do trabalho, onde fica `analysis/` (comum a todos os planos).
+    """
+
+    if not validation["audio_processing"]["ducking"]:
+        return validation
+    placements = _segment_placements(document["segments"], validation["timeline"]["segments"])
+    for track in validation.get("audio_tracks", ()):
+        if track["role"] == "voice":
+            placements.setdefault(track["source_id"], []).append(
+                _Placement(float(track["start_s"]), float(track["end_s"]), float(track["in_s"]), float(track["out_s"]), bool(track["loop"]))
+            )
+    records = {str(record["id"]): record for record in validation["sources"]}
+    fragments: list[tuple[float, float]] = []
+    for source_id in sorted(placements):
+        record = records[source_id]
+        speech = read_speech(root, source_id, int(record["size_bytes"]), record["duration_seconds"])
+        fragments.extend(_source_to_timeline(placements[source_id], speech, include_loops=True))
+    merged = _union_intervals(fragments)
+    if len(merged) > MAX_DUCKING_SPEECH_RUNS:
+        raise plan_error("A fala detectada excede o limite de trechos do ducking.")
+    validation["_ducking_speech"] = [(_rounded(start), _rounded(end)) for start, end in merged]
+    return validation
 
 
 # --- Leitura única dos planos do trabalho (a raiz e `plans/<nome>/`) ---------------------------------------
@@ -1664,6 +2166,47 @@ def unreadable_plans_field(unreadable: tuple[str, ...]) -> dict[str, list[str]]:
     return {"unreadable_plans": list(unreadable)} if unreadable else {}
 
 
+HDR_NOT_TONEMAPPED = "HDR_NOT_TONEMAPPED"
+"""Código do aviso de fonte HDR sem tone mapping; fonte única do `plan validate`, do `render preview` e do `render full`."""
+
+
+def hdr_warnings(sources: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    """Aviso `HDR_NOT_TONEMAPPED` com os `source_id` HDR sem tone mapping, ou lista vazia.
+
+    Regra única do aviso (decisão 12 da phase 21): vale para qualquer lista de registros produzida por
+    `_inspect_sources`, então o `plan validate` e os renders de preview e full a chamam sobre `validation["sources"]`.
+    Desde a 2.17.0 a fonte HDR usada sem `input_lut` recebe tone mapping (`tonemap` verdadeiro no registro) e não avisa;
+    avisa a que fica sem ele (`profile.hdr_tonemap: false` ou com `input_lut`), que sai convertida para 8 bits SDR direto
+    e aparece lavada se a LUT não fizer a conversão.
+    Ordem dos itens: a das fontes do plano; sem fonte HDR a lista é vazia e o envelope não ganha o campo.
+    """
+
+    items = [str(source["id"]) for source in sources if source.get("hdr") and not source.get("tonemap")]
+    return [{"code": HDR_NOT_TONEMAPPED, "items": items}] if items else []
+
+
+SOURCE_VFR = "SOURCE_VFR"
+"""Código do aviso de fonte com taxa de quadros provavelmente variável (2.17.0)."""
+
+
+def vfr_warnings(sources: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    """Aviso `SOURCE_VFR` com os `source_id` de taxa provavelmente variável (`media._is_variable_frame_rate`), ou vazio.
+
+    A fonte continua aceita: o grafo usa a taxa média como constante, o que pode deixar cortes fora da grade e escorregar
+    a sincronia em gravações longas de celular. `source normalize` converte para taxa constante.
+    """
+
+    items = [str(source["id"]) for source in sources if source.get("variable_frame_rate")]
+    return [{"code": SOURCE_VFR, "items": items}] if items else []
+
+
+def source_warnings(sources: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    """Todos os avisos sobre as fontes, na ordem fixa dos códigos (`HDR_NOT_TONEMAPPED`, `SOURCE_VFR`); fonte única dos
+    envelopes de validate, preview e full."""
+
+    return [*hdr_warnings(sources), *vfr_warnings(sources)]
+
+
 def validate_plan(workdir: str | Path | ResolvedPlan) -> dict[str, Any]:
     """Valida o `plan.json` do plano, consulta fontes locais e retorna a timeline e o hash canônico.
 
@@ -1677,4 +2220,7 @@ def validate_plan(workdir: str | Path | ResolvedPlan) -> dict[str, Any]:
     _, result = load_validated_plan(plan)
     unreadable = check_source_ids(scan)
     public = {key: value for key, value in result.items() if not key.startswith("_")}
-    return {**public, **unreadable_plans_field(unreadable)}
+    # Aditivo: `warnings` só existe com fonte HDR ou girada; sem elas as chaves são as de antes
+    # (`tests/test_plan_isolation.py`).
+    warnings = source_warnings(result["sources"])
+    return {**public, **({"warnings": warnings} if warnings else {}), **unreadable_plans_field(unreadable)}

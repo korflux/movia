@@ -11,6 +11,7 @@ import copy
 from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import unittest
@@ -18,7 +19,12 @@ import unittest
 from editor.integrity.approval import approve_workdir
 from editor.plan.schema import DEFAULT_CAPTION_BOXES
 from editor.plan.validation import load_validated_plan
-from editor.render.ffmpeg_graph import _drawtext_filter, build_ffmpeg_graph
+from editor.render.ffmpeg_graph import (
+    _drawtext_filter,
+    _scaled_style_pixels,
+    _text_effects_reach,
+    build_ffmpeg_graph,
+)
 from editor.render.full import render_full
 from editor.render.preview import render_preview
 from tests.test_captions_plan import caption, segment
@@ -40,9 +46,11 @@ def render_plan(source: Path, aspect: str, declared: bool) -> dict:
     }
     if declared:
         style.update({"x": 0.15, "y": 0.3, "width": 0.7, "height": 0.25, "align": "right"})
-    # Uma sequência de hastes tem base sem descendentes e mede duas linhas pela quebra
-    # aproximada existente. A full 16:9 usa 1280, e a 9:16 usa 1080 de largura.
-    repeats = (34 if declared else 44) if aspect == "16:9" else (22 if declared else 27)
+    # Uma sequência de hastes tem base sem descendentes e quebra em duas linhas pela largura real da Arial Bold
+    # (2.17.0, `render/glyphs.py`). Cada valor é o meio da faixa que dá duas linhas, medida no grafo da full: 16:9
+    # padrão 44 a 84, 16:9 declarada 34 a 64, 9:16 padrão 36 a 70, 9:16 declarada 28 a 54. A full 16:9 usa 1280,
+    # e a 9:16 usa 1080 de largura.
+    repeats = (48 if declared else 64) if aspect == "16:9" else (40 if declared else 52)
     long_text = "I " * repeats
     return {
         "schema_version": 2, "profile": {"aspect_ratio": aspect},
@@ -138,20 +146,47 @@ class CaptionsRenderTests(unittest.TestCase):
                     box = plan["captions"]["style"] if declared else DEFAULT_CAPTION_BOXES[aspect]
                     for kind, result in (("preview", preview), ("full", full)):
                         width, height = result["video"]["width"], result["video"]["height"]
+                        # O texto recua da base da caixa pelo alcance do contorno e da sombra, na escala do canvas; a
+                        # borda de fora do contorno fica a esse alcance menos a largura do próprio contorno.
+                        def scaled(value: int) -> int:
+                            return _scaled_style_pixels(value, width, full["video"]["width"])
+
+                        outline_px = scaled(plan["captions"]["style"]["outline"]["width_px"])
+                        reach = _text_effects_reach(plan["captions"]["style"], scaled)
                         path = workdir / f"{kind}.mp4"
                         bounds = []
                         for index in (20, 65):  # 0,8 s e 2,6 s: uma linha e duas linhas.
                             frame = read_rgb_frame(path, width, height, frame_index=index)
                             white = colored_bounds(frame, width, height, "white")
+                            if white is None and kind == "preview":
+                                # Na preview 9:16 a haste tem 1 pixel e, conforme a posição fracionária dela na linha
+                                # (a quebra pela largura real da 2.17.0 enche a linha e muda essas posições), o centro
+                                # branco se mistura ao contorno no 4:2:0 e nenhum pixel passa do limiar. A caixa é
+                                # então medida pelo contorno vermelho, recuado pela largura dele, como a base abaixo. A
+                                # full continua exigindo o branco.
+                                red_box = colored_bounds(frame, width, height, "red")
+                                self.assertIsNotNone(red_box)
+                                white = (red_box[0] + outline_px, red_box[1] - outline_px,
+                                         red_box[2] + outline_px, red_box[3] - outline_px)
                             self.assertIsNotNone(white)
                             left, right, top, bottom = white
                             self.assertGreaterEqual(left, int(box["x"] * width) - 2)
                             self.assertLessEqual(right, (box["x"] + box["width"]) * width + 2)
                             self.assertGreaterEqual(top, int(box["y"] * height) - 2)
-                            self.assertAlmostEqual(bottom, (box["y"] + box["height"]) * height - 1, delta=3)
-                            self.assertIsNotNone(colored_bounds(frame, width, height, "red"))
+                            # A base é medida pelo contorno vermelho: na preview 9:16 a última linha ("I I") tem
+                            # poucos pixels brancos e o filtro de ringing acima a descarta, o contorno não.
+                            red = colored_bounds(frame, width, height, "red")
+                            self.assertIsNotNone(red)
+                            box_bottom = (box["y"] + box["height"]) * height - 1
+                            self.assertAlmostEqual(red[3], box_bottom - (reach - outline_px), delta=3)
+                            self.assertLessEqual(red[3], box_bottom + 1)
+                            if kind == "full":
+                                # O contorno embaixo da última linha aparece inteiro, abaixo do branco: antes a
+                                # superfície do tamanho da caixa o recortava (Shorts do S04E26, 2026-11-28). Na
+                                # preview ele tem 1 px e o 4:2:0 o mistura ao branco, então só a full prova isso.
+                                self.assertGreater(red[3], bottom)
                             self.assertIsNotNone(colored_bounds(frame, width, height, "blue"))
-                            bounds.append(white)
+                            bounds.append((left, right, top, red[3]))
                             # FFmpeg publica PNGs dos mesmos quadros conferidos acima.
                             subprocess.run([
                                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
@@ -178,6 +213,52 @@ class CaptionsRenderTests(unittest.TestCase):
                     self.assertNotEqual(response.returncode, 0)
                     self.assertEqual(json.loads(response.stdout)["error"]["code"], "APPROVAL_STALE")
                     self.assertEqual(hashlib.sha256(full_path.read_bytes()).hexdigest(), before)
+
+    def test_a9_caption_box_is_anchored_at_the_bottom_of_the_caption_box_with_the_text_offset_by_the_padding(self) -> None:
+        """A9: cada ocorrência mostra a caixa vermelha colada à base da caixa da legenda, com o texto afastado pela folga."""
+        padding = 12
+        plan = {
+            "schema_version": 2, "profile": {"aspect_ratio": "16:9"},
+            "sources": [{"id": "main", "kind": "video", "path": str(self.source)}],
+            "segments": [segment(0, 3)], "cuts": [], "layers": [],
+            "captions": {
+                "style": {"font": "Arial Bold", "size_px": 48, "color": "#FFFFFF",
+                          "box": {"color": "#FF0000", "padding_px": padding}},
+                "items": [caption(0.2, 1.0, text="I I I"), caption(1.5, 2.4, text="I I I I I I I I")],
+            },
+        }
+        workdir = self.root / "a9"
+        workdir.mkdir()
+        (workdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        approve_workdir(workdir)
+        result = render_full(workdir)
+        width, height = result["video"]["width"], result["video"]["height"]
+        default = DEFAULT_CAPTION_BOXES["16:9"]
+        layer_left, layer_right = int(default["x"] * width), math.ceil((default["x"] + default["width"]) * width)
+        layer_bottom = math.ceil((default["y"] + default["height"]) * height)
+        widths = []
+        for index in (15, 50):  # 0,6 s e 2,0 s: uma ocorrência cada
+            frame = read_rgb_frame(workdir / "full.mp4", width, height, frame_index=index)
+            box = colored_bounds(frame, width, height, "red")
+            text = colored_bounds(frame, width, height, "white")
+            self.assertIsNotNone(box, index)
+            self.assertIsNotNone(text, index)
+            box_left, box_right, box_top, box_bottom = box
+            self.assertAlmostEqual(box_bottom, layer_bottom - 1, delta=2)  # ancorada embaixo da caixa da legenda
+            self.assertGreaterEqual(box_left, layer_left - 1)
+            self.assertLessEqual(box_right, layer_right + 1)
+            self.assertAlmostEqual((box_left + box_right) / 2, (layer_left + layer_right) / 2, delta=3)  # alinhamento central
+            # O texto fica afastado das quatro bordas da caixa por pelo menos a folga (o bloco de texto
+            # ainda tem o espaço lateral do avanço dos glifos e o do entrelinha em cima e embaixo).
+            self.assertGreaterEqual(text[0] - box_left, padding - 2)
+            self.assertGreaterEqual(box_right - text[1], padding - 2)
+            self.assertGreaterEqual(text[2] - box_top, padding - 2)
+            self.assertGreaterEqual(box_bottom - text[3], padding - 2)
+            widths.append(box_right - box_left)
+        self.assertGreater(widths[1], widths[0])  # a caixa acompanha o bloco: texto maior, caixa mais larga
+        for index in (2, 30, 65, 74):  # antes (0,08 s), entre (1,2 s) e depois (2,6 s e 2,96 s) das ocorrências não há caixa
+            frame = read_rgb_frame(workdir / "full.mp4", width, height, frame_index=index)
+            self.assertIsNone(colored_bounds(frame, width, height, "red"), index)
 
     def test_captions_follow_layers_and_no_captions_preserves_graph(self) -> None:
         """O caminho opcional não altera o grafo existente e os labels nunca colidem."""

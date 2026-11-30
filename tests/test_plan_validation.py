@@ -71,8 +71,13 @@ def fake_inspect_source(
     *,
     require_audio: bool,
     require_video: bool,
+    allow_alpha_layer: bool = False,
 ) -> MediaMetadata:
-    """Fornece metadados determinísticos para testes que devem parar antes do FFprobe."""
+    """Fornece metadados determinísticos para testes que devem parar antes do FFprobe.
+
+    `allow_alpha_layer` espelha a assinatura real (MEDIA-02): o plano o pede para toda fonte de vídeo, e as
+    fontes falsas são H.264 sem alfa, então ele não muda o resultado.
+    """
 
     is_audio_only = path.suffix.lower() == ".mp3"
     return MediaMetadata(
@@ -90,15 +95,17 @@ def fake_inspect_source(
     )
 
 
-def fake_long_video_source(path: Path, *, require_audio: bool, require_video: bool) -> MediaMetadata:
-    """Fornece uma fonte longa determinística para testar o limite da timeline."""
+def fake_long_video_source(
+    path: Path, *, require_audio: bool, require_video: bool, allow_alpha_layer: bool = False
+) -> MediaMetadata:
+    """Fornece uma fonte longa determinística para testar o limite da timeline (assinatura real, MEDIA-02)."""
 
     return MediaMetadata(
         path=path,
         container="mp4",
         audio_codec="aac",
         video_codec="h264",
-        duration_seconds=3_600.0,
+        duration_seconds=plan_validation.MAX_TIMELINE_DURATION_SECONDS,
         size_bytes=path.stat().st_size,
         sample_rate=48_000,
         channels=1,
@@ -765,6 +772,34 @@ class PlanValidationTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, "PLAN_INVALID")
                 inspect.assert_not_called()
 
+    def test_invalid_look_and_input_lut_shape_is_rejected_before_media_probe(self) -> None:
+        """Forma de `look` e de `input_lut` (campo, tipo, extensão, faixa da intensidade) falha antes do FFprobe."""
+
+        invalid = {
+            "look_unknown_field": ("segments", {"path": "a.cube", "extra": 1}),
+            "look_not_object": ("segments", "a.cube"),
+            "look_without_path": ("segments", {"intensity": 0.5}),
+            "look_path_not_cube": ("segments", {"path": "a.3dl"}),
+            "look_intensity_text": ("segments", {"path": "a.cube", "intensity": "1"}),
+            "look_intensity_above": ("segments", {"path": "a.cube", "intensity": 1.01}),
+            "input_lut_not_text": ("sources", 3),
+            "input_lut_not_cube": ("sources", "a.txt"),
+        }
+        for name, (where, value) in invalid.items():
+            with self.subTest(name=name):
+                document = load_workflow_plan()
+                if where == "segments":
+                    document["segments"][0]["video"]["look"] = value
+                else:
+                    document["sources"][0]["input_lut"] = value
+                with workspace_tempdir() as workdir:
+                    write_plan(workdir, document)
+                    with patch("editor.plan.validation.media.inspect_source") as inspect:
+                        with self.assertRaises(CliError) as raised:
+                            validate_plan(workdir)
+                self.assertEqual(raised.exception.code, "PLAN_INVALID")
+                inspect.assert_not_called()
+
     def test_relative_source_cannot_escape_workdir(self) -> None:
         """Confirma que um caminho relativo com traversal falha antes da inspeção de mídia."""
 
@@ -852,7 +887,8 @@ class PlanValidationTests(unittest.TestCase):
                     "video": {
                         "source_id": "main",
                         "in_s": 0,
-                        "out_s": 3_600,
+                        # O teto da timeline vem do teto de duração das fontes (`media.MAX_SOURCE_DURATION_SECONDS`).
+                        "out_s": plan_validation.MAX_TIMELINE_DURATION_SECONDS,
                         "fit": "preserve",
                     },
                     "audio": {"mode": "mute", "tracks": []},

@@ -21,6 +21,7 @@ Prova em quatro frentes, todas com HTTP e FFmpeg reais:
 from __future__ import annotations
 
 import base64
+import copy
 from contextlib import contextmanager
 import ctypes
 import hashlib
@@ -51,6 +52,9 @@ from uuid import uuid4
 
 from editor.contracts import CliError
 from editor.integrity.approval import approve_workdir, verify_approval
+from editor import dependencies
+from editor.plan.canonical import canonical_sha256
+from editor.plan.schema import MAX_CAPTION_TEXT_CHARS
 from editor.plan.validation import load_validated_plan, validate_plan
 from editor.render import live
 from editor.render.proxy import build_proxies
@@ -2175,7 +2179,11 @@ class SessionSecurityTests(UiTestCase):
             self.assertNotIn("unsafe-inline", policy)
             self.assertNotIn("<script", page)
             self.assertNotIn("href=", page)
-            self.assertIn("Abra a interface de novo pela CLI: editor ui start.", page)
+            # T17 (Etapa 2): a frase e o comando ficam em linhas próprias, o comando em destaque; até a 2.18.0 era uma linha só,
+            # "Abra a interface de novo pela CLI: editor ui start.". O limite de sessões troca exatamente este trecho.
+            self.assertIn(ui_server._INVALID_HINT.decode("utf-8"), page)
+            self.assertIn("Abra a interface de novo pela CLI:", page)
+            self.assertIn("<code>editor ui start</code>", page)
 
     def test_host_must_be_exactly_the_loopback_address_and_port(self) -> None:
         with serving(self.workdir) as harness:
@@ -2229,6 +2237,8 @@ class SessionSecurityTests(UiTestCase):
             self.assertEqual((third.status, third.headers["x-editor-error"]), (429, "UI_SESSION_LIMIT"))
             self.assertIn("text/html", third.headers["content-type"])
             self.assertIn("Limite de sessões", third.body.decode("utf-8"))
+            self.assertIn("Duas sessões estão ativas.", third.body.decode("utf-8"))
+            self.assertNotIn("editor ui start", third.body.decode("utf-8"))
             self.assertIn("style-src 'sha256-", third.headers["content-security-policy"])
             self.assertNotIn(harness.token, third.body.decode("utf-8"))
             self.assertNotIn("set-cookie", third.headers)
@@ -2562,7 +2572,8 @@ class SessionSecurityTests(UiTestCase):
     def test_static_files_are_packaged_and_served_only_from_the_static_folder(self) -> None:
         with serving(self.workdir) as harness:
             client = harness.client()
-            types = {"app.css": "text/css", "app.js": "text/javascript", "index.html": "text/html"}
+            types = {"app.css": "text/css", "app.js": "text/javascript", "index.html": "text/html",
+                     "space-grotesk-variable.ttf": "font/ttf", "jetbrains-mono-variable.woff2": "font/woff2"}
             for name, kind in types.items():
                 with self.subTest(name):
                     response = client.get(f"/static/{name}")
@@ -2575,13 +2586,23 @@ class SessionSecurityTests(UiTestCase):
             self.assertIn('href="/static/app.css"', page)
             self.assertNotRegex(page, r"<script(?![^>]*\bsrc=)")
             self.assertNotRegex(page, r"https?://(?!127\.0\.0\.1)")
+            # As licenças OFL vão no pacote junto das fontes, mas não são servidas (extensão fora da allowlist).
+            self.assertEqual(client.get("/static/ofl-space-grotesk.txt").status, 404)
+            # A folha de estilo só carrega fontes do próprio servidor.
+            css = client.get("/static/app.css").body.decode("utf-8")
+            self.assertEqual(
+                set(re.findall(r'url\("([^"]+)"\)', css)),
+                {"/static/space-grotesk-variable.ttf", "/static/jetbrains-mono-variable.woff2"},
+            )
 
     def test_the_package_declares_the_static_files_as_package_data(self) -> None:
         pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["tool"]["setuptools"]["package-data"]["editor.ui"], ["static/*"])
         static = PROJECT_ROOT / "src" / "editor" / "ui" / "static"
         self.assertLessEqual(
-            {"app.css", "app.js", "index.html", "invalid.html"}, {entry.name for entry in static.iterdir()}
+            {"app.css", "app.js", "index.html", "invalid.html", "space-grotesk-variable.ttf", "jetbrains-mono-variable.woff2",
+             "ofl-space-grotesk.txt", "ofl-jetbrains-mono.txt"},
+            {entry.name for entry in static.iterdir()},
         )
 
 
@@ -2598,6 +2619,36 @@ class PlanStateTests(UiTestCase):
         self.assertEqual(response.status, 200, response.body)
         return response.json["data"]
 
+    def test_state_answers_304_with_the_same_etag_and_a_new_body_after_the_plan_changes(self) -> None:
+        """2.18.0: `ETag` no estado; com `If-None-Match` igual, 304 sem corpo e com os cabeçalhos de segurança; o plano
+        alterado (ou um `ETag` velho) devolve 200 com a visão nova e outro `ETag`."""
+        with ui_workdir() as workdir:
+            self.install(workdir, simple_plan())
+            with serving(workdir) as harness:
+                client = harness.client()
+                wait_until(lambda: self.state(client)["state"] == "ready", message="o plano não ficou pronto")
+                first = client.get("/api/state")
+                etag = first.headers["etag"]
+                self.assertRegex(etag, r'^"[0-9a-f]{32}"$')
+                self.assertEqual(client.get("/api/state").headers["etag"], etag, "sem mudança o ETag é o mesmo")
+                cached = client.get("/api/state", headers={"If-None-Match": etag})
+                self.assertEqual((cached.status, cached.body), (304, b""))
+                self.assertEqual(cached.headers["etag"], etag)
+                for name in ("content-security-policy", "x-content-type-options", "cache-control"):
+                    self.assertIn(name, cached.headers)
+                stale = client.get("/api/state", headers={"If-None-Match": '"' + "0" * 32 + '"'})
+                self.assertEqual(stale.status, 200)
+                plan = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+                plan["segments"][0]["video"]["out_s"] = float(plan["segments"][0]["video"]["out_s"]) - 0.5
+                plan["segments"][0]["audio"]["tracks"][0]["out_s"] = plan["segments"][0]["video"]["out_s"]
+                (workdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+                wait_until(lambda: client.get("/api/state", headers={"If-None-Match": etag}).status == 200,
+                           message="o plano alterado não mudou o ETag")
+                changed = client.get("/api/state", headers={"If-None-Match": etag})
+                self.assertNotEqual(changed.headers["etag"], etag)
+                # Sessão sem cookie continua recusada: o 304 nunca escapa da autenticação.
+                self.assertEqual(client.get("/api/state", headers={"If-None-Match": etag}, cookie=False).status, 401)
+
     def test_state_exposes_the_validated_plan_without_paths_or_secrets(self) -> None:
         with ui_workdir() as workdir:
             self.install(workdir, rich_plan())
@@ -2612,6 +2663,8 @@ class PlanStateTests(UiTestCase):
             plan = data["plan"]
             self.assertEqual(plan["plan_sha256"], validation["plan_sha256"])
             self.assertRegex(plan["sources_fingerprint"], r"^[0-9a-f]{64}$")
+            # Plano sem LUT nem look: o estado não ganha o campo do aviso de cor (phase 21).
+            self.assertNotIn("uses_lut", plan)
             self.assertEqual(plan["duration_s"], validation["timeline"]["duration_seconds"])
             self.assertEqual(plan["frame_rate"], 25.0)
             self.assertEqual(
@@ -2711,6 +2764,62 @@ class PlanStateTests(UiTestCase):
                     timeout_s=10, message="a impressão não mudou com a troca da fonte",
                 )
                 self.assertEqual(replaced["sources"][0]["size_bytes"], source.stat().st_size)
+
+    def test_phase_21_a14_state_tells_that_the_plan_uses_a_lut_without_any_path(self) -> None:
+        """A14 (servidor): `uses_lut` só existe com `input_lut` ou `look`, é booleano e o caminho do `.cube` não sai."""
+
+        for where in ("input_lut", "look"):
+            with self.subTest(where=where), ui_workdir() as workdir:
+                document = simple_plan()
+                if where == "input_lut":
+                    document["sources"][0]["input_lut"] = "luts/segredo-conv.cube"
+                else:
+                    document["segments"][0]["video"]["look"] = {"path": "luts/segredo-conv.cube", "intensity": 0.5}
+                self.install(workdir, document, names=("main.mp4",))
+                cube = workdir / "luts" / "segredo-conv.cube"
+                cube.parent.mkdir()
+                cube.write_text("LUT_3D_SIZE 2\n" + "0.5 0.5 0.5\n" * 8, encoding="ascii")
+                with serving(workdir) as harness:
+                    client = harness.client()
+                    raw = client.get("/api/state").body.decode("utf-8")
+                    plan = self.state(client)["plan"]
+                self.assertIs(plan["uses_lut"], True)
+                for private in ("segredo-conv", "luts", str(workdir)):
+                    self.assertNotIn(private, raw)
+
+    def test_the_fingerprint_of_a_plan_without_bound_files_is_the_one_of_the_sources_only(self) -> None:
+        """Sem texto nem `.cube` a impressão é a de antes (fontes de mídia, tamanho e `mtime_ns`), byte a byte."""
+
+        with ui_workdir() as workdir:
+            self.install(workdir, simple_plan(), names=("main.mp4",))
+            status = (workdir / "sources" / "main.mp4").stat()
+            expected = canonical_sha256([{"source_id": "main", "size_bytes": status.st_size, "mtime_ns": status.st_mtime_ns}])
+            with serving(workdir) as harness:
+                self.assertEqual(self.state(harness.client())["plan"]["sources_fingerprint"], expected)
+
+    def test_the_fingerprint_changes_when_a_bound_cube_changes(self) -> None:
+        """Trocar o `.cube` vinculado muda a impressão (o selo e a página percebem), sem mudar o hash do plano."""
+
+        with ui_workdir() as workdir:
+            document = simple_plan()
+            document["sources"][0]["input_lut"] = "luts/conv.cube"
+            self.install(workdir, document, names=("main.mp4",))
+            cube = workdir / "luts" / "conv.cube"
+            cube.parent.mkdir()
+            cube.write_text("LUT_3D_SIZE 2\n" + "0.5 0.5 0.5\n" * 8, encoding="ascii")
+            with serving(workdir) as harness:
+                client = harness.client()
+                first = self.state(client)["plan"]
+                cube.write_text("LUT_3D_SIZE 2\n" + "0.25 0.25 0.25\n" * 8, encoding="ascii")
+                changed = wait_until(
+                    lambda: (lambda plan: plan if plan["sources_fingerprint"] != first["sources_fingerprint"] else None)(self.state(client)["plan"]),
+                    timeout_s=10, message="a impressão não mudou com o conteúdo do .cube",
+                )
+                self.assertEqual(changed["plan_sha256"], first["plan_sha256"])
+                # Nenhum caminho do `.cube` nem do trabalho sai pelo estado.
+                raw = client.get("/api/state").body.decode("utf-8")
+                for private in ("conv.cube", str(workdir)):
+                    self.assertNotIn(private, raw)
 
     def test_an_invalid_plan_reports_a_safe_error_and_keeps_the_last_valid_version(self) -> None:
         with ui_workdir() as workdir:
@@ -3154,7 +3263,8 @@ class MediaApiTests(BigSourceTestCase):
     def test_the_scrub_frame_is_a_jpeg_of_the_requested_resolution(self) -> None:
         with ui_workdir() as workdir:
             self.install(workdir, simple_plan())
-            with serving(workdir) as harness:
+            # O scrub monta o grafo só do quadro pedido (`frames=1`), não de T ao fim do plano (S04E53, 2026-11-29).
+            with patch.object(live, "prepare_live", wraps=live.prepare_live) as prepared, serving(workdir) as harness:
                 client = harness.client()
                 for resolution, canvas in (("full", (160, 90)), ("1/2", (80, 44)), ("1/4", (40, 22))):
                     with self.subTest(resolution=resolution):
@@ -3168,6 +3278,9 @@ class MediaApiTests(BigSourceTestCase):
                         path.write_bytes(response.body)
                         video = probe(path)["streams"][0]
                         self.assertEqual((video["codec_name"], video["width"], video["height"]), ("mjpeg", *canvas))
+                frame_calls = [call for call in prepared.call_args_list if call.kwargs.get("audio") is False]
+                self.assertEqual(len(frame_calls), 3)
+                self.assertTrue(all(call.kwargs.get("frames") == 1 for call in frame_calls), frame_calls)
             # O quadro é o do núcleo da T1 (a prova bit a bit contra o stream está em `test_live_stream`).
             document, validation = load_validated_plan(workdir)
             self.assertEqual(live.extract_frame(workdir, document, validation, 4.5, "full")[:2], b"\xff\xd8")
@@ -3311,6 +3424,184 @@ class SourceUsageTests(UiTestCase):
                 )
                 self.assertEqual((broken["state"], broken["plan"] is not None), ("outdated", True))
                 self.assertEqual(broken["error"]["code"], "SOURCE_INVALID")
+
+
+def audio_tracks_plan() -> dict[str, Any]:
+    """Plano de 6 s (S1 em [0, 4] com main 2 a 6 e S2 em [4, 6] com main 12 a 14) com duas trilhas de `voice` (wav de 10 s).
+
+    `voice` só é usada pelas trilhas, nunca por um segmento: a trilha 1 (música) vai de 1 a 3 s na montagem, lendo
+    `voice` de 2 a 4 s; a trilha 2 (efeito, `loop`) cobre 2 a 6 s e repete `voice` de 8 a 10 s.
+    """
+
+    document = base_plan(
+        [segment(2, 6), segment(12, 14)],
+        sources=[
+            {"id": "main", "kind": "video", "path": "sources/main.mp4"},
+            {"id": "voice", "kind": "audio", "path": "sources/voice.wav"},
+        ],
+    )
+    document["audio_tracks"] = [
+        {"source_id": "voice", "role": "music", "start_s": 1, "end_s": 3, "in_s": 2},
+        {"source_id": "voice", "role": "effect", "start_s": 2, "end_s": 6, "in_s": 8, "loop": True},
+    ]
+    return document
+
+
+class AudioTracksSelectionTests(UiTestCase):
+    """A15: o uso das fontes e o "Copiar para IA" listam as trilhas de `audio_tracks`, mesmo fora de segmento."""
+
+    NAMES = ("main.mp4", "voice.wav")
+
+    def test_a15_a_source_used_only_by_tracks_shows_the_track_intervals_in_usage_and_in_the_source_selection(self) -> None:
+        """A15: `voice` só aparece nas trilhas e tem `kind` `track`, índice da trilha e o intervalo (loop como nos usos)."""
+
+        with ui_workdir() as workdir:
+            self.install(workdir, audio_tracks_plan(), names=self.NAMES)
+            with serving(workdir) as harness:
+                client = harness.client()
+                sources = {item["id"]: item for item in client.get("/api/state").json["data"]["plan"]["sources"]}
+                selection = client.get("/api/source/selection?source_id=voice&start=2&end=9").json["data"]
+
+        uses = [(u["kind"], u["index"], u["role"], u["source_in_s"], u["source_out_s"], u["start_s"], u["end_s"], u["loop"])
+                for u in sources["voice"]["uses"]]
+        self.assertEqual(uses, [("track", 1, "music", 2.0, 4.0, 1.0, 3.0, False), ("track", 2, "effect", 8.0, 10.0, 2.0, 6.0, True)])
+        self.assertEqual(sources["voice"]["used_count"], 2)
+        self.assertEqual([(u["kind"], u["index"]) for u in sources["main"]["uses"]][:1], [("segment", 1)])
+        self.assertEqual(sources["main"]["used_count"], 2, "as trilhas não entram na contagem de usos de `main`")
+        self.assertEqual(
+            [(part["kind"], part["index"], part["role"], part["source_in_s"], part["source_out_s"], part["start_s"], part["end_s"], part["loop"])
+             for part in selection["parts"]],
+            [("track", 1, "music", 2.0, 4.0, 1.0, 3.0, False), ("track", 2, "effect", 8.0, 9.0, 2.0, 6.0, True)],
+        )
+        self.assertIn(
+            '- Trilha 1 (music): 2.000 s a 4.000 s da fonte, na montagem de 00:00:01:00 a 00:00:03:00 (1.000 s a 3.000 s)',
+            selection["text"],
+        )
+        self.assertIn("na montagem, em loop, de 00:00:02:00 a 00:00:06:00 (2.000 s a 6.000 s)", selection["text"])
+
+    def test_a15_the_montage_selection_lists_the_tracks_that_cross_it_before_the_request(self) -> None:
+        """A15: com `audio_tracks`, `tracks` e a seção "Trilhas:" (fonte, role, intervalos na fonte e na montagem) vêm antes de "Pedido:"."""
+
+        with ui_workdir() as workdir:
+            self.install(workdir, audio_tracks_plan(), names=self.NAMES)
+            with serving(workdir) as harness:
+                client = harness.client()
+                crossing = client.get("/api/selection?start=2.5&end=5").json["data"]
+                before = client.get("/api/selection?start=0&end=0.5").json["data"]
+
+        self.assertEqual(
+            crossing["tracks"],
+            [
+                {"index": 1, "source_id": "voice", "role": "music", "loop": False, "source_in_s": 3.5, "source_out_s": 4.0,
+                 "start_s": 2.5, "end_s": 3.0},
+                {"index": 2, "source_id": "voice", "role": "effect", "loop": True, "source_in_s": 8.0, "source_out_s": 10.0,
+                 "start_s": 2.5, "end_s": 5.0},
+            ],
+        )
+        lines = crossing["text"].split("\n")
+        self.assertEqual(lines[-4:], [
+            "Trilhas:",
+            '- Trilha 1 (music): fonte "voice", 3.500 s a 4.000 s da fonte, na montagem de 00:00:02:12 a 00:00:03:00 (2.500 s a 3.000 s)',
+            '- Trilha 2 (effect): fonte "voice", 8.000 s a 10.000 s da fonte, na montagem, em loop, de 00:00:02:12 a 00:00:05:00 (2.500 s a 5.000 s)',
+            "Pedido:",
+        ])
+        self.assertEqual(lines[lines.index("Legendas:") + 1], "- nenhum")
+        self.assertEqual(before["tracks"], [])
+        self.assertTrue(before["text"].endswith("Trilhas:\n- nenhum\nPedido:"))
+
+    def test_a15_a_plan_without_audio_tracks_keeps_the_2_8_0_keys_and_text(self) -> None:
+        """A15 (preservação): sem `audio_tracks` a seleção na montagem não ganha `tracks` nem "Trilhas:", e os usos não ganham `role`."""
+
+        with ui_workdir() as workdir:
+            self.install(workdir, simple_plan())
+            with serving(workdir) as harness:
+                client = harness.client()
+                data = client.get("/api/selection?start=0&end=2").json["data"]
+                uses = client.get("/api/state").json["data"]["plan"]["sources"][0]["uses"]
+
+        self.assertNotIn("tracks", data)
+        self.assertNotIn("Trilhas:", data["text"])
+        self.assertTrue(data["text"].endswith("Legendas:\n- nenhum\nPedido:"))
+        self.assertTrue(all("role" not in use for use in uses))
+
+
+VIEW_KEYS_2_9_0 = {
+    "plan_sha256", "sources_fingerprint", "duration_s", "frame_rate", "profile", "sources", "segments", "layers", "captions",
+}
+"""Chaves de `data.plan` de `GET /api/state` na 2.9.0 (plano sem `audio_tracks` e sem `crossfade`)."""
+
+SEGMENT_KEYS_2_9_0 = {
+    "index", "start_s", "end_s", "duration_s", "audio_start_s", "audio_end_s", "source_id", "source_in_s", "source_out_s", "fit",
+    "audio_mode", "tracks",
+}
+"""Chaves de cada segmento de `data.plan.segments` na 2.9.0."""
+
+
+class PlanViewPhase18Tests(UiTestCase):
+    """A11 (phase 18): `/api/state` traz as trilhas validadas e o crossfade dos cortes só quando o plano os declara."""
+
+    NAMES = ("main.mp4", "voice.wav")
+
+    def plan_view(self, document: dict[str, Any]) -> dict[str, Any]:
+        """`data.plan` de `GET /api/state` para o plano dado."""
+
+        with ui_workdir() as workdir:
+            self.install(workdir, document, names=self.NAMES)
+            with serving(workdir) as harness:
+                response = harness.client().get("/api/state")
+        self.assertEqual(response.status, 200, response.body)
+        return response.json["data"]["plan"]
+
+    def test_a11_com_trilhas_o_estado_traz_as_trilhas_validadas_com_os_padroes(self) -> None:
+        """A11: com `audio_tracks`, `plan.audio_tracks` lista cada trilha com os campos públicos e os padrões aplicados."""
+
+        document = audio_tracks_plan()
+        document["audio_tracks"][0].update({"fade_in_s": 0.5, "gain_points": [{"t_s": 0.5, "gain_db": -6}]})
+        plan = self.plan_view(document)
+        music, effect = plan["audio_tracks"]
+        self.assertEqual(
+            music,
+            {"source_id": "voice", "role": "music", "start_s": 1.0, "end_s": 3.0, "in_s": 2.0, "gain_db": 0.0, "loop": False,
+             "fade_in_s": 0.5, "fade_out_s": 0.0, "gain_points": [{"t_s": 0.5, "gain_db": -6.0}], "source_out_s": 4.0},
+        )
+        self.assertEqual((effect["role"], effect["loop"], effect["gain_points"]), ("effect", True, []))
+        # Com `loop` o fim do intervalo na fonte é o fim da fonte (10 s), não `in_s` + duração (8 + 4 = 12 s): a dica da timeline o usa.
+        self.assertEqual((effect["in_s"], effect["source_out_s"]), (8.0, 10.0))
+        self.assertEqual(set(plan) - VIEW_KEYS_2_9_0, {"audio_tracks"})
+        self.assertEqual({key for segment in plan["segments"] for key in segment} - SEGMENT_KEYS_2_9_0, set())
+
+    def test_a11_sem_trilhas_nem_crossfade_o_estado_tem_as_chaves_da_2_9_0(self) -> None:
+        """A11 (preservação): sem `audio_tracks` e sem `crossfade` o conjunto de chaves da visão e de cada segmento é o da 2.9.0."""
+
+        for name, document in (("simples", simple_plan()), ("rico", rich_plan())):
+            with self.subTest(name):
+                with ui_workdir() as workdir:
+                    self.install(workdir, document)
+                    with serving(workdir) as harness:
+                        plan = harness.client().get("/api/state").json["data"]["plan"]
+                self.assertEqual(set(plan), VIEW_KEYS_2_9_0)
+                for segment in plan["segments"]:
+                    self.assertEqual(set(segment), SEGMENT_KEYS_2_9_0)
+
+    def test_a11_crossfade_aparece_so_nos_segmentos_vizinhos_do_corte_declarado(self) -> None:
+        """A11: corte com `crossfade: true` põe `crossfade_out_s` no anterior e `crossfade_in_s` no seguinte; `false` não põe nada."""
+
+        def cut_plan(crossfade: bool) -> dict[str, Any]:
+            document = base_plan(
+                [segment(2, 6), segment(12, 14, [track(11.7, 14.0)]), segment(22, 24)],
+                cuts=[{"after_segment": 1, "type": "j", "duration_s": 0.3, "crossfade": crossfade}],
+                sources=[{"id": "main", "kind": "video", "path": "sources/main.mp4"}],
+            )
+            return document
+
+        crossed = self.plan_view(cut_plan(True))["segments"]
+        self.assertEqual(crossed[0]["crossfade_out_s"], 0.3)
+        self.assertNotIn("crossfade_in_s", crossed[0])
+        self.assertEqual(crossed[1]["crossfade_in_s"], 0.3)
+        self.assertNotIn("crossfade_out_s", crossed[1])
+        self.assertEqual(set(crossed[2]), SEGMENT_KEYS_2_9_0)
+        plain = self.plan_view(cut_plan(False))["segments"]
+        self.assertTrue(all(set(segment) == SEGMENT_KEYS_2_9_0 for segment in plain))
 
 
 class SourceSelectionTests(UiTestCase):
@@ -3664,6 +3955,531 @@ class SourceMediaApiTests(BigSourceTestCase):
                 self.assertEqual((response.status, response.headers["x-editor-start-s"]), (200, "29.960000"))
 
 
+# --- Lista de pedidos da revisão (P3, P5 e P6) ------------------------------------------------------
+
+
+class RequestsTextApiTests(UiTestCase):
+    """`POST /api/requests/text`: o texto "Copiar pedidos para IA" e a recusa de tudo fora da allowlist do corpo.
+
+    Rota real, servidor real e plano real (`rich_plan`); nada é gravado e a nota escrita pelo humano nunca vai ao log.
+    """
+
+    def setUp(self) -> None:
+        self.workdir_context = ui_workdir()
+        self.workdir = self.workdir_context.__enter__()
+        self.addCleanup(self.workdir_context.__exit__, None, None, None)
+        self.install(self.workdir, rich_plan())
+
+    def post(self, harness: Harness, client: Client, body: Any, *, headers: dict[str, str] | None = None,
+             cookie: bool = True) -> Response:
+        """`POST /api/requests/text` com a origem própria (a menos que `headers` a troque) e o corpo (bytes ou JSON)."""
+
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+        merged = {"Origin": f"http://127.0.0.1:{harness.port}", **(headers or {})}
+        return client.request("POST", "/api/requests/text", body=payload, headers=merged, cookie=cookie)
+
+    def test_the_text_lists_each_request_with_target_times_and_note_in_the_copy_conventions(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            plan = client.get("/api/state").json["data"]["plan"]
+            rate, sha = plan["frame_rate"], plan["plan_sha256"]
+            tc = lambda seconds: format_timecode(seconds, rate)  # noqa: E731
+            requests = [
+                {"action": "delete", "target": "item", "kind": "caption", "index": 2},
+                {"action": "change", "target": "frame", "t": 5.0, "note": "tirar o logo do canto"},
+                {"action": "change", "target": "range", "start": 3.5, "end": 6.5, "note": "cortar a respiração"},
+                {"action": "delete", "target": "item", "kind": "segment", "index": 1},
+                {"action": "change", "target": "item", "kind": "layer", "index": 2, "note": "logo menor"},
+                {"action": "delete", "target": "source_frame", "source_id": "main", "t": 12.5},
+            ]
+            response = self.post(harness, client, {"plan_sha256": sha, "requests": requests})
+            self.assertEqual(response.status, 200, response.body)
+            data = response.json["data"]
+            self.assertEqual(data["count"], 6)
+            lines = data["text"].split("\n")
+            self.assertEqual(lines[:4], [
+                "Pedidos da revisão",
+                f"Trabalho: {self.workdir.name}",
+                "Plano: raiz do trabalho (plan.json), sem --plan",
+                f"Plano (SHA-256): {sha}",
+            ])
+            self.assertEqual(lines[4], f'1. Excluir item: legenda 2 "Segunda\\nfala com \\"aspas\\"", montagem {tc(4.2)} a {tc(4.9)} (4.200 s a 4.900 s)')
+            self.assertEqual(lines[5], f'2. Alterar quadro: montagem {tc(5.0)} (5.000 s), segmento 2 (fonte "main", 13.000 s). Pedido: "tirar o logo do canto"')
+            self.assertEqual(lines[6], f'3. Alterar trecho: montagem {tc(3.5)} a {tc(6.5)} (3.500 s a 6.500 s); segmentos 1, 2 e 3. Pedido: "cortar a respiração"')
+            self.assertEqual(lines[7], f'4. Excluir item: segmento 1 (fonte "main", 2.000 s a 6.000 s), montagem {tc(0)} a {tc(4)} (0.000 s a 4.000 s)')
+            self.assertEqual(lines[8], f'5. Alterar item: camada 2 (imagem) fonte "logo", montagem {tc(3)} a {tc(7)} (3.000 s a 7.000 s). Pedido: "logo menor"')
+            self.assertTrue(lines[9].startswith('6. Excluir quadro da fonte: fonte "main" '), lines[9])
+            self.assertIn("aparece na montagem em", lines[9])
+            self.assertIn("(segmento 2)", lines[9])
+            self.assertEqual(len(lines), 10)
+            # Só leitura: nada novo no trabalho, e a nota do humano não vai ao log.
+            self.assertFalse((self.workdir / "approval.json").exists())
+            self.assertFalse(any("tirar o logo" in line or "respiração" in line for line in harness.logs))
+
+    def test_a_list_larger_than_the_one_kib_approval_body_is_accepted_up_to_its_own_ceiling(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = client.get("/api/state").json["data"]["plan"]["plan_sha256"]
+            note = "é" * ui_limits.REQUEST_NOTE_MAX_CHARS
+            requests = [{"action": "change", "target": "frame", "t": 1.0, "note": note}] * ui_limits.REQUESTS_MAX_ITEMS
+            body = json.dumps({"plan_sha256": sha, "requests": requests}).encode()
+            self.assertGreater(len(body), ui_limits.BODY_MAX_BYTES)
+            self.assertLessEqual(len(body), ui_limits.REQUESTS_BODY_MAX_BYTES)
+            response = self.post(harness, client, body)
+            self.assertEqual((response.status, response.json["data"]["count"]), (200, ui_limits.REQUESTS_MAX_ITEMS))
+            too_big = b'{"plan_sha256": "' + sha.encode() + b'", "requests": [], "x": "' + b"a" * ui_limits.REQUESTS_BODY_MAX_BYTES + b'"}'
+            self.assertEqual(self.post(harness, client, too_big).status, 400)
+
+    def test_another_plan_version_is_plan_changed_and_nothing_is_described(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            response = self.post(harness, client, {"plan_sha256": "0" * 64, "requests": [
+                {"action": "delete", "target": "frame", "t": 1.0}]})
+            self.assertEqual((response.status, response.code), (409, "PLAN_CHANGED"))
+            self.assertNotIn("Pedidos da revisão", response.body.decode("utf-8"))
+
+    def test_every_malformed_body_or_request_is_argument_invalid_without_echoing_it(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = client.get("/api/state").json["data"]["plan"]["plan_sha256"]
+            ok = {"action": "delete", "target": "frame", "t": 1.0}
+            bad_requests = {
+                "lista vazia": [],
+                "lista acima do teto": [ok] * (ui_limits.REQUESTS_MAX_ITEMS + 1),
+                "pedido não objeto": ["x"],
+                "ação desconhecida": [{**ok, "action": "move"}],
+                "alvo desconhecido": [{**ok, "target": "layer"}],
+                "campo a mais": [{**ok, "x": 1}],
+                "alterar sem nota": [{"action": "change", "target": "frame", "t": 1.0}],
+                "excluir com nota": [{**ok, "note": "x"}],
+                "nota vazia": [{"action": "change", "target": "frame", "t": 1.0, "note": "   "}],
+                "nota longa": [{"action": "change", "target": "frame", "t": 1.0, "note": "a" * (ui_limits.REQUEST_NOTE_MAX_CHARS + 1)}],
+                "nota com controle": [{"action": "change", "target": "frame", "t": 1.0, "note": "a\x07b"}],
+                "nota não texto": [{"action": "change", "target": "frame", "t": 1.0, "note": 3}],
+                "tempo negativo": [{**ok, "t": -0.1}],
+                "tempo depois do fim": [{**ok, "t": 8.5}],
+                "tempo texto": [{**ok, "t": "1"}],
+                "tempo booleano": [{**ok, "t": True}],
+                "trecho invertido": [{"action": "delete", "target": "range", "start": 3, "end": 2}],
+                "trecho vazio": [{"action": "delete", "target": "range", "start": 2, "end": 2}],
+                "índice zero": [{"action": "delete", "target": "item", "kind": "segment", "index": 0}],
+                "índice fora": [{"action": "delete", "target": "item", "kind": "segment", "index": 4}],
+                "índice fracionário": [{"action": "delete", "target": "item", "kind": "segment", "index": 1.5}],
+                "índice booleano": [{"action": "delete", "target": "item", "kind": "segment", "index": True}],
+                "tipo de item desconhecido": [{"action": "delete", "target": "item", "kind": "plan", "index": 1}],
+                "trilha sem audio_tracks": [{"action": "delete", "target": "item", "kind": "track", "index": 1}],
+                "fonte de imagem": [{"action": "delete", "target": "source_frame", "source_id": "logo", "t": 0}],
+                "fonte fora do plano": [{"action": "delete", "target": "source_frame", "source_id": "outra", "t": 0}],
+                "fonte caminho": [{"action": "delete", "target": "source_frame", "source_id": "../plan.json", "t": 0}],
+                "tempo da fonte depois do fim": [{"action": "delete", "target": "source_frame", "source_id": "main", "t": 31}],
+            }
+            for name, requests in bad_requests.items():
+                with self.subTest(name):
+                    response = self.post(harness, client, {"plan_sha256": sha, "requests": requests})
+                    self.assertEqual((response.status, response.code), (400, "ARGUMENT_INVALID"), response.body)
+                    self.assertNotIn("plan.json", response.body.decode("utf-8"))
+            bad_bodies = {
+                "sem requests": json.dumps({"plan_sha256": sha}).encode(),
+                "hash fora do formato": json.dumps({"plan_sha256": "ABC", "requests": [ok]}).encode(),
+                "campo a mais": json.dumps({"plan_sha256": sha, "requests": [ok], "x": 1}).encode(),
+                "plano vazio": json.dumps({"plan_sha256": sha, "requests": [ok], "plan": ""}).encode(),
+                "não JSON": b"nada",
+                "não objeto": b"[]",
+                "chave repetida": ('{"plan_sha256": "%s", "requests": [], "requests": []}' % sha).encode(),
+            }
+            for name, body in bad_bodies.items():
+                with self.subTest(name):
+                    self.assertEqual(self.post(harness, client, body).status, 400)
+            self.assertEqual(self.post(harness, client, {"plan_sha256": sha, "requests": [ok], "plan": "nao-existe"}).status, 404)
+
+    def test_the_route_requires_the_session_and_its_own_origin_and_only_accepts_post(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = client.get("/api/state").json["data"]["plan"]["plan_sha256"]
+            body = {"plan_sha256": sha, "requests": [{"action": "delete", "target": "frame", "t": 1.0}]}
+            self.assertEqual(self.post(harness, client, body, cookie=False).status, 401)
+            self.assertEqual(self.post(harness, client, body, headers={"Origin": "http://evil.example"}).status, 403)
+            payload = json.dumps(body).encode()
+            self.assertEqual(client.request("POST", "/api/requests/text", body=payload).status, 403, "sem Origin")
+            self.assertEqual(client.get("/api/requests/text").status, 405)
+            self.assertEqual(self.post(harness, client, body).status, 200)
+
+
+# --- Edição do texto da legenda pela revisão (P7) -------------------------------------------------
+
+
+class CaptionTextApiTests(UiTestCase):
+    """`POST /api/captions/text`: a única escrita da interface no plano, com o servidor, o plano e o disco reais.
+
+    Cobre o caminho feliz (só o texto muda, o plano segue válido, o hash muda e a aprovação fica desatualizada), o plano de
+    `plans/<nome>/`, o conflito com o agente, a repetição, duas gravações simultâneas, os limites do texto e do corpo e o
+    acesso indevido, sempre conferindo que a recusa não tocou no arquivo e que o texto não vai ao log.
+    """
+
+    def setUp(self) -> None:
+        self.workdir_context = ui_workdir()
+        self.workdir = self.workdir_context.__enter__()
+        self.addCleanup(self.workdir_context.__exit__, None, None, None)
+        self.install(self.workdir, rich_plan())
+        self.plan_path = self.workdir / "plan.json"
+
+    def post(self, harness: Harness, client: Client, body: Any, *, headers: dict[str, str] | None = None,
+             cookie: bool = True) -> Response:
+        """`POST /api/captions/text` com a origem própria (a menos que `headers` a troque) e o corpo (bytes ou JSON)."""
+
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+        merged = {"Origin": f"http://127.0.0.1:{harness.port}", **(headers or {})}
+        return client.request("POST", "/api/captions/text", body=payload, headers=merged, cookie=cookie)
+
+    def shown_sha(self, client: Client, plan: str | None = None) -> str:
+        """SHA-256 que a tela exibe para o plano (a raiz sem nome); o de `plans/` é carregado sob demanda, então espera."""
+
+        query = "" if plan is None else f"?plan={plan}"
+        loaded = wait_until(lambda: client.get(f"/api/state{query}").json["data"]["plan"], message="o plano não carregou")
+        return loaded["plan_sha256"]
+
+    def test_saving_changes_only_the_caption_text_keeps_the_plan_valid_and_makes_the_approval_stale(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = self.shown_sha(client)
+            plan = client.get("/api/state").json["data"]["plan"]
+            approved = client.request("POST", "/api/approve", body=json.dumps(
+                {"plan_sha256": sha, "sources_fingerprint": plan["sources_fingerprint"]}).encode(),
+                headers={"Origin": f"http://127.0.0.1:{harness.port}"})
+            self.assertEqual(approved.status, 200, approved.body)
+            before = json.loads(self.plan_path.read_text(encoding="utf-8"))
+            response = self.post(harness, client, {"plan_sha256": sha, "index": 1, "text": "Fala corrigida, com acento"})
+            self.assertEqual(response.status, 200, response.body)
+            data = response.json["data"]
+            self.assertEqual((data["index"], data["occurrences"]), (1, 1))
+            self.assertNotEqual(data["plan_sha256"], sha)
+            raw = self.plan_path.read_text(encoding="utf-8")
+            after = json.loads(raw)
+            expected = copy.deepcopy(before)
+            expected["captions"]["items"][0]["text"] = "Fala corrigida, com acento"
+            self.assertEqual(after, expected, "só o texto da legenda 1 mudou")
+            self.assertEqual(list(after), list(before), "a ordem das chaves é a lida")
+            self.assertIn("Fala corrigida, com acento", raw, "UTF-8 sem escape")
+            self.assertTrue(raw.startswith('{\n  "'), "indentação de 2")
+            self.assertEqual(validate_plan(self.workdir)["plan_sha256"], data["plan_sha256"], "o plano gravado é válido e é o do hash")
+            wait_until(lambda: self.shown_sha(client) == data["plan_sha256"], message="a vigia não recarregou o plano")
+            wait_until(lambda: client.get("/api/state").json["data"]["approval"]["state"] == "stale",
+                       message="a aprovação não ficou desatualizada")
+            self.assertIn("ui: legenda gravada", "\n".join(harness.logs))
+            self.assertFalse(any("Fala corrigida" in line for line in harness.logs), "o texto não vai ao log")
+            self.assertEqual([entry.name for entry in (self.workdir / ".tmp").glob(".plan-*")], [], "sem temporário sobrando")
+
+    def test_a_plan_of_plans_folder_is_edited_alone_and_a_line_break_is_kept(self) -> None:
+        other = self.workdir / "plans" / "curto"
+        other.mkdir(parents=True)
+        (other / "plan.json").write_text(json.dumps(rich_plan()), encoding="utf-8")
+        root_before = self.plan_path.read_bytes()
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = self.shown_sha(client, "curto")
+            response = self.post(harness, client, {"plan_sha256": sha, "index": 2, "text": "Linha um\nlinha dois", "plan": "curto"})
+            self.assertEqual(response.status, 200, response.body)
+            edited = json.loads((other / "plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(edited["captions"]["items"][1]["text"], "Linha um\nlinha dois")
+            self.assertEqual(self.plan_path.read_bytes(), root_before, "a raiz não muda")
+
+    def test_a_plan_changed_by_the_agent_is_refused_without_writing_and_a_repeat_is_refused_too(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = self.shown_sha(client)
+            # O agente muda o plano (outro texto na legenda 2) depois que a tela carregou a versão `sha`.
+            agent = json.loads(self.plan_path.read_text(encoding="utf-8"))
+            agent["captions"]["items"][1]["text"] = "Mudado pelo agente"
+            self.write_plan(self.workdir, agent)
+            agent_bytes = self.plan_path.read_bytes()
+            response = self.post(harness, client, {"plan_sha256": sha, "index": 1, "text": "Da revisão"})
+            self.assertEqual((response.status, response.code), (409, "PLAN_CHANGED"))
+            self.assertEqual(self.plan_path.read_bytes(), agent_bytes, "nada gravado")
+            self.assertIn("ui: legenda não gravada (PLAN_CHANGED)", "\n".join(harness.logs))
+            # Repetição: a primeira gravação muda o hash, então o mesmo pedido de novo é recusado.
+            current = validate_plan(self.workdir)["plan_sha256"]
+            body = {"plan_sha256": current, "index": 1, "text": "Primeira vez"}
+            self.assertEqual(self.post(harness, client, body).status, 200)
+            saved = self.plan_path.read_bytes()
+            again = self.post(harness, client, body)
+            self.assertEqual((again.status, again.code), (409, "PLAN_CHANGED"))
+            self.assertEqual(self.plan_path.read_bytes(), saved)
+
+    def test_two_simultaneous_saves_of_the_same_version_write_exactly_one(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = self.shown_sha(client)
+            results: list[int] = []
+            barrier = threading.Barrier(2)
+
+            def save(text: str) -> None:
+                barrier.wait()
+                results.append(self.post(harness, client, {"plan_sha256": sha, "index": 1, "text": text}).status)
+
+            threads = [threading.Thread(target=save, args=(text,)) for text in ("Versão A", "Versão B")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            self.assertEqual(sorted(results), [200, 409])
+            text = json.loads(self.plan_path.read_text(encoding="utf-8"))["captions"]["items"][0]["text"]
+            self.assertIn(text, ("Versão A", "Versão B"))
+
+    def test_text_index_and_body_outside_the_allowlist_are_refused_without_touching_the_file(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = self.shown_sha(client)
+            original = self.plan_path.read_bytes()
+            cases = {
+                "texto vazio": {"plan_sha256": sha, "index": 1, "text": ""},
+                "só espaços": {"plan_sha256": sha, "index": 1, "text": "   "},
+                "201 caracteres": {"plan_sha256": sha, "index": 1, "text": "a" * (MAX_CAPTION_TEXT_CHARS + 1)},
+                "texto número": {"plan_sha256": sha, "index": 1, "text": 7},
+                "texto nulo": {"plan_sha256": sha, "index": 1, "text": None},
+                "caractere de controle": {"plan_sha256": sha, "index": 1, "text": "a\x07b"},
+                "tabulação": {"plan_sha256": sha, "index": 1, "text": "a\tb"},
+                "índice zero": {"plan_sha256": sha, "index": 0, "text": "ok"},
+                "índice negativo": {"plan_sha256": sha, "index": -1, "text": "ok"},
+                "índice fora": {"plan_sha256": sha, "index": 3, "text": "ok"},
+                "índice fracionário": {"plan_sha256": sha, "index": 1.5, "text": "ok"},
+                "índice booleano": {"plan_sha256": sha, "index": True, "text": "ok"},
+                "índice texto": {"plan_sha256": sha, "index": "1", "text": "ok"},
+                "campo a mais": {"plan_sha256": sha, "index": 1, "text": "ok", "style": {}},
+                "sem texto": {"plan_sha256": sha, "index": 1},
+                "hash fora do formato": {"plan_sha256": sha.upper(), "index": 1, "text": "ok"},
+                "plano vazio": {"plan_sha256": sha, "index": 1, "text": "ok", "plan": ""},
+            }
+            for name, body in cases.items():
+                with self.subTest(name):
+                    response = self.post(harness, client, body)
+                    self.assertEqual((response.status, response.code), (400, "ARGUMENT_INVALID"), response.body)
+                    self.assertEqual(self.plan_path.read_bytes(), original)
+            self.assertEqual(self.post(harness, client, b"x" * (ui_limits.CAPTION_BODY_MAX_BYTES + 1)).status, 400)
+            self.assertEqual(self.post(harness, client, b"nada").status, 400)
+            self.assertEqual(self.post(harness, client, {"plan_sha256": sha, "index": 1, "text": "ok", "plan": "nao-existe"}).status, 404)
+            # O teto do corpo cabe o texto mais longo aceito, escapado em JSON.
+            longest = "\U0001F600" * (MAX_CAPTION_TEXT_CHARS // 2)
+            self.assertLessEqual(len(json.dumps({"plan_sha256": sha, "index": 1, "text": longest}).encode()), ui_limits.CAPTION_BODY_MAX_BYTES)
+            self.assertEqual(self.plan_path.read_bytes(), original)
+
+    def test_the_route_requires_session_origin_and_post_and_an_invalid_plan_is_not_written(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = self.shown_sha(client)
+            original = self.plan_path.read_bytes()
+            body = {"plan_sha256": sha, "index": 1, "text": "ok"}
+            self.assertEqual(self.post(harness, client, body, cookie=False).status, 401)
+            self.assertEqual(self.post(harness, client, body, headers={"Origin": "http://evil.example"}).status, 403)
+            self.assertEqual(client.request("POST", "/api/captions/text", body=json.dumps(body).encode()).status, 403)
+            wrong_host = client.request("POST", "/api/captions/text", body=json.dumps(body).encode(),
+                                        headers={"Origin": f"http://127.0.0.1:{harness.port}", "Host": "localhost"})
+            self.assertEqual(wrong_host.code, "UI_HOST_INVALID")
+            self.assertEqual(client.get("/api/captions/text").status, 405)
+            self.assertEqual(self.plan_path.read_bytes(), original)
+            # Plano inválido no disco (o agente quebrou o arquivo): a gravação é recusada e o arquivo fica como está.
+            self.plan_path.write_text("{ quebrado", encoding="utf-8")
+            broken = self.plan_path.read_bytes()
+            response = self.post(harness, client, body)
+            self.assertEqual((response.status, response.code), (409, "PLAN_INVALID"))
+            self.assertEqual(self.plan_path.read_bytes(), broken)
+
+    def test_a_plan_without_captions_has_no_item_to_edit(self) -> None:
+        self.install(self.workdir, simple_plan())
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            response = self.post(harness, client, {"plan_sha256": self.shown_sha(client), "index": 1, "text": "ok"})
+            self.assertEqual((response.status, response.code), (400, "ARGUMENT_INVALID"))
+
+
+# --- Fonte inteira: tira, picos, aproveitamento e ajuste de trecho usado (P2, S1 a S3) -------------
+
+
+class SourceOverviewApiTests(UiTestCase):
+    """`GET /api/source/strip`, `GET /api/source/peaks`, os campos `used_parts`/`used_fraction` e o pedido `adjust`.
+
+    FFmpeg real sobre as fontes sintéticas da classe (`main` de 30 s com áudio, `voice` WAV de 10 s, `logo` PNG).
+    """
+
+    def setUp(self) -> None:
+        self.workdir_context = ui_workdir()
+        self.workdir = self.workdir_context.__enter__()
+        self.addCleanup(self.workdir_context.__exit__, None, None, None)
+        self.install(self.workdir, source_plan(), names=SOURCE_NAMES)
+
+    def test_the_strip_is_a_jpeg_mosaic_of_the_whole_source_and_is_reused(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            response = client.get("/api/source/strip?source_id=main")
+            self.assertEqual((response.status, response.headers["content-type"]), (200, "image/jpeg"), response.body)
+            self.assertTrue(response.body.startswith(b"\xff\xd8"))
+            tiles, width, height = (int(response.headers[f"x-editor-{name}"]) for name in ("tiles", "tile-width", "tile-height"))
+            self.assertEqual((tiles, height), (ui_limits.STRIP_TILES, ui_limits.STRIP_TILE_HEIGHT))
+            self.assertEqual(width % 2, 0)
+            probe = subprocess.run(
+                [str(dependencies.resolve_executable("ffprobe")), "-v", "error", "-show_entries", "stream=width,height", "-of", "json", "-"],
+                input=response.body, capture_output=True, check=True,
+            )
+            stream = json.loads(probe.stdout)["streams"][0]
+            self.assertEqual((stream["width"], stream["height"]), (tiles * width, height), "um mosaico de uma linha")
+            again = client.get("/api/source/strip?source_id=main")
+            self.assertEqual(again.body, response.body, "a segunda leitura vem do cache")
+
+    def test_the_strip_reads_the_source_proxy_and_holds_it_while_the_ffmpeg_reads(self) -> None:
+        """Com proxy, a tira lê o proxy (e não o original) e o mantém marcado em uso até o FFmpeg terminar (2026-11-29)."""
+        from editor.ui import overview
+
+        proxy_path = self.workdir / ".tmp" / "proxy-da-tira.mp4"
+        proxy_path.parent.mkdir(exist_ok=True)
+        shutil.copy2(self.workdir / "sources" / "main.mp4", proxy_path)
+        original = overview._run_bytes
+        seen: list[tuple[list[str], bool]] = []
+        with serving(self.workdir) as harness:
+            manager = harness.server.review
+
+            def recording(arguments, timeout_s):
+                with manager._lock:
+                    seen.append((arguments, bool(manager._active_paths.get(proxy_path))))
+                return original(arguments, timeout_s)
+
+            with patch.object(manager, "_proxy_for", return_value=proxy_path), \
+                    patch.object(overview, "_run_bytes", recording):
+                response = harness.client().get("/api/source/strip?source_id=main")
+            self.assertEqual(response.status, 200, response.body)
+            self.assertTrue(response.body.startswith(b"\xff\xd8"))
+            (arguments, held), = seen
+            self.assertEqual(arguments[arguments.index("-i") + 1], str(proxy_path))
+            self.assertNotIn("-hwaccel", arguments, "lendo o proxy a tira não tenta a GPU")
+            self.assertTrue(held, "o proxy não estava marcado em uso enquanto o FFmpeg o lia")
+            with manager._lock:
+                self.assertNotIn(proxy_path, manager._active_paths)
+
+    def test_without_proxy_the_strip_tries_the_gpu_and_falls_back_to_the_cpu(self) -> None:
+        """Sem proxy e com GPU utilizável, a tira tenta o NVDEC; se ele falha, avisa a pausa da GPU e sai pela CPU."""
+        from editor.ui import overview
+
+        original = overview._run_bytes
+        attempts: list[bool] = []
+
+        def gpu_breaks(arguments, timeout_s):
+            attempts.append("-hwaccel" in arguments)
+            if "-hwaccel" in arguments:
+                raise overview.overview_failed()
+            return original(arguments, timeout_s)
+
+        with serving(self.workdir) as harness:
+            manager = harness.server.review
+            with patch.object(manager, "_proxy_for", return_value=None), \
+                    patch.object(manager, "_gpu_usable", return_value=True), \
+                    patch.object(manager, "gpu_failed") as failed, \
+                    patch.object(overview, "_run_bytes", gpu_breaks):
+                response = harness.client().get("/api/source/strip?source_id=main")
+            self.assertEqual(response.status, 200, response.body)
+            self.assertEqual(attempts, [True, False], "uma tentativa pela GPU e o retorno à CPU")
+            failed.assert_called_once()
+
+    def test_a_500_logs_the_route_the_code_and_the_cause_type_without_message_or_path(self) -> None:
+        """Toda resposta 500 de API deixa no log a rota, o código e o tipo da causa (o áudio 500 do S04E53 não deixava nada).
+
+        A mensagem da causa leva o caminho da fonte e não pode chegar ao log; a query (com `source_id`) também não.
+        """
+        from editor.ui import overview
+
+        def failing(record, *arguments, **options):
+            try:
+                raise ValueError(f"leitura falhou em {self.workdir}")
+            except ValueError as error:
+                raise overview.overview_failed() from error
+
+        with patch.object(overview, "build_strip", failing), serving(self.workdir) as harness:
+            client = harness.client()
+            self.assertEqual(client.get("/api/source/strip?source_id=main").status, 500)
+            self.assertIn("ui: falha em /api/source/strip: OVERVIEW_FAILED (ValueError)", harness.logs)
+            joined = "\n".join(harness.logs)
+            self.assertNotIn(str(self.workdir), joined)
+            self.assertNotIn("source_id", joined)
+            # Erro do cliente (400) não é falha do servidor e não ganha linha de causa.
+            client.get("/api/source/strip?source_id=outra")
+            self.assertFalse([line for line in harness.logs if "falha em" in line and "OVERVIEW" not in line])
+
+    def test_peaks_cover_the_whole_audio_and_sources_without_image_or_audio_are_handled(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            voice = client.get("/api/source/peaks?source_id=voice").json["data"]
+            self.assertEqual((voice["has_audio"], voice["buckets"], len(voice["peaks"])), (True, ui_limits.PEAK_BUCKETS, ui_limits.PEAK_BUCKETS))
+            self.assertTrue(all(0 <= peak <= 255 for peak in voice["peaks"]))
+            # O `sine` do lavfi tem amplitude 1/8 (4096 de 32768): perto de 32 na escala de 0 a 255, em toda a duração.
+            self.assertTrue(15 <= max(voice["peaks"]) <= 40, max(voice["peaks"]))
+            self.assertGreater(min(voice["peaks"][:-2]), 10, "o seno ocupa a fonte inteira")
+            self.assertEqual(client.get("/api/source/strip?source_id=voice").code, "ARGUMENT_INVALID", "fonte de áudio não tem tira")
+            for query in ("source_id=logo", "source_id=outra", "source_id=..%2Fplan.json", "source_id=main&x=1", ""):
+                with self.subTest(query):
+                    self.assertEqual(client.get(f"/api/source/peaks?{query}").status, 400)
+                    self.assertEqual(client.get(f"/api/source/strip?{query}").status, 400)
+
+    def test_a_short_source_with_a_single_keyframe_still_fills_the_whole_strip(self) -> None:
+        # Regressão: a fonte de 2 s do exemplo `workflow` tem um quadro-chave só; sem o `tpad` o `tile` nunca completava os
+        # quadros e o FFmpeg saía com código 0 e nenhum byte.
+        from editor.ui.overview import build_strip
+
+        _, validation = load_validated_plan(PROJECT_ROOT / "tests" / "fixtures" / "workflow")
+        record = next(item for item in validation["sources"] if item["kind"] == "video")
+        strip = build_strip(record)
+        self.assertTrue(strip["jpeg"].startswith(bytes([0xFF, 0xD8])), "JPEG")
+        self.assertEqual(strip["tiles"], ui_limits.STRIP_TILES)
+
+    def test_reduce_peaks_takes_the_largest_absolute_value_of_each_equal_band(self) -> None:
+        from array import array
+        from editor.ui.overview import reduce_peaks
+
+        self.assertEqual(reduce_peaks(array("h", [0, 100, -32768, 5, 0, 0]), 3), [1, 255, 0])
+        self.assertEqual(reduce_peaks(array("h"), 4), [0, 0, 0, 0])
+        self.assertEqual(len(reduce_peaks(array("h", [1, 2, 3]), 10)), 10, "mais faixas que amostras")
+
+    def test_the_state_reports_the_used_parts_and_the_used_fraction_of_each_source(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sources = {item["id"]: item for item in client.get("/api/state").json["data"]["plan"]["sources"]}
+            # `main` (30 s): usos unidos em 2 a 6, 11,7 a 14,5 e 22 a 26 (EXPECTED_MAIN_USES) = 4 + 2,8 + 4 = 10,8 s.
+            self.assertEqual(sources["main"]["used_parts"], 3)
+            self.assertAlmostEqual(sources["main"]["used_fraction"], 0.36, places=4)
+            self.assertEqual((sources["main"]["width"], sources["main"]["height"]), (160, 90))
+            self.assertEqual(sources["voice"]["used_parts"], 1)
+            self.assertNotIn("width", sources["voice"])
+
+    def test_an_adjusted_box_is_described_as_expand_shorten_or_move_with_the_overlap(self) -> None:
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            sha = client.get("/api/state").json["data"]["plan"]["plan_sha256"]
+            base = {"action": "adjust", "target": "source_use", "source_id": "main", "kind": "segment", "index": 2,
+                    "from_in": 12.0, "from_out": 14.0}
+
+            def text(*requests: dict[str, Any]) -> Response:
+                return client.request("POST", "/api/requests/text", body=json.dumps({"plan_sha256": sha, "requests": list(requests)}).encode(),
+                                      headers={"Origin": f"http://127.0.0.1:{harness.port}"})
+
+            response = text({**base, "to_in": 10.75, "to_out": 14.0}, {**base, "to_in": 12.0, "to_out": 13.0},
+                            {**base, "to_in": 21.0, "to_out": 23.0})
+            self.assertEqual(response.status, 200, response.body)
+            lines = response.json["data"]["text"].split("\n")[4:]
+            self.assertEqual(lines[0], '1. Expandir: segmento 2, fonte "main", entrada de 12.000 s para 10.750 s (+1.250 s)')
+            self.assertEqual(lines[1], '2. Encurtar: segmento 2, fonte "main", saída de 14.000 s para 13.000 s (-1.000 s)')
+            self.assertEqual(lines[2], '3. Mover: segmento 2, fonte "main", de 12.000 s a 14.000 s para 21.000 s a 23.000 s (+9.000 s); sobrepõe o segmento 3')
+            for name, request in {
+                "sem mudança": {**base, "to_in": 12.0, "to_out": 14.0},
+                "mover mudando a duração": {**base, "to_in": 13.0, "to_out": 16.0},
+                "janela de outra versão": {**base, "from_in": 11.0, "to_in": 10.0, "to_out": 14.0},
+                "fora da fonte": {**base, "to_in": 12.0, "to_out": 31.0},
+                "invertida": {**base, "to_in": 13.0, "to_out": 12.5},
+                "ajuste em outro alvo": {"action": "adjust", "target": "frame", "t": 1.0},
+                "alvo de ajuste com excluir": {**base, "action": "delete", "to_in": 10.0, "to_out": 14.0},
+                "uso inexistente": {**base, "index": 9, "to_in": 10.0, "to_out": 14.0},
+                "tipo de uso desconhecido": {**base, "kind": "caption", "to_in": 10.0, "to_out": 14.0},
+                "fonte de imagem": {**base, "source_id": "logo", "to_in": 10.0, "to_out": 14.0},
+            }.items():
+                with self.subTest(name):
+                    self.assertEqual(text(request).status, 400)
+
+
 # --- Aprovação pela interface (T6) ------------------------------------------------------------------
 
 
@@ -3974,6 +4790,28 @@ class ApprovalApiTests(UiTestCase):
             # O plano é o mesmo e a fonte é outra: só o SHA-256 do conteúdo percebe.
             self.assertEqual(self.await_approval(client, "stale")["approved_at"], None)
 
+    def test_a_cube_with_other_content_makes_the_approval_stale_until_reapproved_by_the_button(self) -> None:
+        """Trocar o `.cube` vinculado tira o "em dia" do selo; aprovar de novo a versão exibida o devolve."""
+
+        document = simple_plan()
+        document["sources"][0]["input_lut"] = "luts/conv.cube"
+        self.write_plan(self.workdir, document)
+        cube = self.workdir / "luts" / "conv.cube"
+        cube.parent.mkdir()
+        cube.write_text("LUT_3D_SIZE 2\n" + "0.5 0.5 0.5\n" * 8, encoding="ascii")
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            published = approve_workdir(self.workdir)
+            self.assertEqual(self.await_approval(client, "current")["approved_at"], published["approved_at"])
+            before = self.state(client)["plan"]["sources_fingerprint"]
+            cube.write_text("LUT_3D_SIZE 2\n" + "0.25 0.25 0.25\n" * 8, encoding="ascii")
+            wait_until(lambda: self.state(client)["plan"]["sources_fingerprint"] != before, timeout_s=10, message="a impressão não mudou")
+            self.assertEqual(self.await_approval(client, "stale")["approved_at"], None)
+            # O botão aprova a versão que a página já mostra (a nova impressão), e o registro vale de novo.
+            response = self.post(harness, client, self.shown(client))
+            self.assertEqual(response.status, 200, response.body)
+            self.await_approval(client, "current")
+
     def test_an_obsolete_or_corrupted_record_is_stale(self) -> None:
         with serving(self.workdir) as harness:
             client = harness.client()
@@ -4173,9 +5011,13 @@ class ReviewStatusApiTests(UiTestCase):
             # Phase 15 (D14, assertiva alterada de propósito): a resposta ganhou `measuring`, que diz se o servidor ainda mede o
             # ganho de normalização do áudio (a revisão serve o áudio mudo até acabar). A rota, o método e a query seguem
             # exatamente os mesmos (teste acima) e `simple_plan` não normaliza, então aqui ele é falso.
-            self.assertEqual(set(data), {"resolution", "total", "ready", "ranges", "preparing", "measuring"})
+            # 2.22.0 (S4): `measuring_progress` entra ao lado de `measuring`. 2.23.0 (UI-04): `gain_provisional` e
+            # `audio_gain_db`, falso e nulo num plano que não normaliza.
+            self.assertEqual(set(data), {"resolution", "total", "ready", "ranges", "preparing", "measuring", "measuring_progress",
+                                         "gain_provisional", "audio_gain_db"})
             self.assertEqual((data["resolution"], data["total"], data["ready"], data["ranges"], data["preparing"],
-                              data["measuring"]), ("1/4", 2, 0, [], False, False))
+                              data["measuring"], data["gain_provisional"], data["audio_gain_db"]),
+                             ("1/4", 2, 0, [], False, False, False, None))
             self.assertEqual(first.json["command"], "ui review status")
             self.assertEqual(client.get(f"/api/review/video?lease={token}&frame=0").status, 200)
             self.assertEqual(client.get(f"/api/review/status?lease={token}&frame=10").json["data"]["ranges"], [[0, 125]])

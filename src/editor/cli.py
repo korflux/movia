@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Sequence
+from pathlib import Path
+from typing import Any, Sequence
 
 from .analysis.audio import analyze_audio
 from .analysis.captions import (
@@ -24,7 +25,7 @@ from .analysis.cuts import (
     CUTS_PAD_BEFORE_DEFAULT_S,
     suggest_cuts,
 )
-from .analysis.frames import extract_frames
+from .analysis.frames import extract_frames, extract_timeline_frames, timeline_source_id
 from .analysis.transcription import analyze_transcription
 from .capabilities import collect_capabilities
 from .contracts import (
@@ -35,13 +36,31 @@ from .contracts import (
     serialize_envelope,
     success_envelope,
 )
-from .integrity.approval import approve_workdir
-from .plan.validation import validate_plan
+from .integrity.approval import approve_workdir, verify_approval
+from .plan.validation import (
+    check_source_ids,
+    load_validated_plan,
+    read_workdir_plans,
+    unreadable_plans_field,
+    validate_plan,
+)
+from .normalize import normalize_source
 from .render.full import render_full
 from .render.preview import ACCEL_CHOICES, DEFAULT_QUALITY, PROXY_CHOICES, QUALITY_CHOICES, render_preview
 from .render.proxy import build_proxies
+from .render.subtitles import SUBTITLE_FORMATS, subtitle_document
 from .ui.instance import clean_ui, start_ui, stop_ui
-from .workdir import ResolvedPlan, derive_source_id, init_workdir, resolve_plan, resolve_workdir
+from .workdir import (
+    ResolvedPlan,
+    as_resolved_plan,
+    derive_source_id,
+    init_workdir,
+    prepare_captions_layout,
+    publish_captions_atomic,
+    relative_artifact_path,
+    resolve_plan,
+    resolve_workdir,
+)
 
 
 class HelpRequested(Exception):
@@ -98,10 +117,67 @@ def _add_plan_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_frames_origin_arguments(parser: argparse.ArgumentParser) -> None:
+    """Origem dos frames, uma e só uma: um arquivo (`--input`) ou a montagem do plano (`--timeline`, com `--plan`).
+
+    `--timeline` substitui a extração sobre uma `preview.mp4` exportada na auditoria do agente; `--plan` só vale com ele.
+    """
+
+    origin = parser.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--input", help="arquivo local MP4 ou MOV com vídeo H.264 ou HEVC")
+    origin.add_argument(
+        "--timeline",
+        action="store_true",
+        help="quadros compostos da montagem do plano no canvas da full, sem exportar preview",
+    )
+    _add_plan_argument(parser)
+
+
 def _resolved_plan(args: argparse.Namespace) -> ResolvedPlan:
     """Resolve o trabalho e o plano de `--plan` antes de qualquer leitura ou gravação do comando."""
 
     return resolve_plan(resolve_workdir(args.workdir), args.plan)
+
+
+def export_captions(workdir: str | Path | ResolvedPlan, fmt: str) -> dict[str, Any]:
+    """Exporta as legendas posicionadas do plano aprovado em `captions.srt` ou `captions.vtt` (`render captions`).
+
+    Única escrita do grupo de legendas: `captions suggest` só lê. Ordem das checagens, para o erro mais
+    barato e mais informativo vir primeiro e nada ser gravado antes da última: formato (`ARGUMENT_INVALID`);
+    `plans/` inseguro; validação do plano (`PLAN_INVALID`); conflito de `source_id` com outro plano; barreira de
+    aprovação, a mesma da full (`APPROVAL_REQUIRED`, `APPROVAL_STALE`); plano sem legenda posicionada
+    (`CAPTIONS_REQUIRED`); destino não regular (`OUTPUT_INVALID`); e só então a serialização e a publicação atômica.
+    Os tempos são os de `validation["captions"]["occurrences"]`, sem recálculo (`render/subtitles.py`); os itens
+    `unplaced` ficam fora do arquivo e voltam em `warnings`. Não renderiza mídia, não toca em `approval.json`,
+    `plan.json`, `preview.mp4` nem `full.mp4`, e a aprovação continua valendo.
+    """
+
+    if fmt not in SUBTITLE_FORMATS:
+        raise CliError("ARGUMENT_INVALID", "O formato de legenda deve ser srt ou vtt.", EXIT_CODES["ARGUMENT"])
+    plan = as_resolved_plan(workdir)
+    scan = read_workdir_plans(plan)
+    document, validation = load_validated_plan(plan)
+    unreadable = check_source_ids(scan)
+    verify_approval(plan, validation)
+    captions = validation.get("captions") or {"occurrences": [], "unplaced": []}
+    if not captions["occurrences"]:
+        raise CliError(
+            "CAPTIONS_REQUIRED",
+            "O plano não tem legenda posicionada na timeline para exportar.",
+            EXIT_CODES["STATE"],
+        )
+    layout = prepare_captions_layout(plan, fmt)
+    publish_captions_atomic(layout, subtitle_document(fmt, captions["occurrences"], document["captions"]["items"]))
+    unplaced = list(captions["unplaced"])
+    return {
+        "artifact_path": str(layout.destination),
+        "relative_artifact_path": relative_artifact_path(layout),
+        "format": fmt,
+        "cue_count": len(captions["occurrences"]),
+        "plan_sha256": validation["plan_sha256"],
+        "warnings": [{"code": "CAPTIONS_UNPLACED", "items": unplaced}] if unplaced else [],
+        **unreadable_plans_field(unreadable),
+    }
 
 
 def _add_accel_argument(parser: argparse.ArgumentParser) -> None:
@@ -194,8 +270,8 @@ def register_shortcut_parsers(subparsers: argparse._SubParsersAction) -> None:
         description="atalho para extract frames",
     )
     _add_workdir_argument(frames_shortcut)
-    _add_source_id_argument(frames_shortcut)
-    frames_shortcut.add_argument("--input", required=True, help="arquivo local MP4 ou MOV com vídeo H.264 ou HEVC")
+    frames_shortcut.add_argument("--source-id", required=False, default=None, help="identificador seguro da fonte (padrão: basename do --input; com --timeline, timeline ou timeline-<plano>)")
+    _add_frames_origin_arguments(frames_shortcut)
     frames_selection = frames_shortcut.add_mutually_exclusive_group(required=True)
     frames_selection.add_argument(
         "--timestamps",
@@ -386,8 +462,8 @@ def build_parser() -> CliArgumentParser:
         description="extrai frames de vídeo e publica um manifesto temporal",
     )
     frames_parser.add_argument("--workdir", required=False, default=None, help="diretório absoluto do trabalho (padrão: diretório atual)")
-    frames_parser.add_argument("--source-id", required=False, default=None, help="identificador seguro da fonte (padrão: basename do --input)")
-    frames_parser.add_argument("--input", required=True, help="arquivo local MP4 ou MOV com vídeo H.264 ou HEVC")
+    frames_parser.add_argument("--source-id", required=False, default=None, help="identificador seguro da fonte (padrão: basename do --input; com --timeline, timeline ou timeline-<plano>)")
+    _add_frames_origin_arguments(frames_parser)
     selection = frames_parser.add_mutually_exclusive_group(required=True)
     selection.add_argument(
         "--timestamps",
@@ -503,6 +579,59 @@ def build_parser() -> CliArgumentParser:
         default=argparse.SUPPRESS,
         help="retorna o resultado estruturado em JSON pelo stdout",
     )
+    captions_export_parser = render_subparsers.add_parser(
+        "captions",
+        help="exporta as legendas do plano aprovado em captions.srt ou captions.vtt",
+        description="valida a aprovação vigente e publica captions.srt ou captions.vtt na pasta do plano",
+    )
+    captions_export_parser.add_argument(
+        "--workdir", required=False, default=None, help="diretório absoluto do trabalho (padrão: diretório atual)"
+    )
+    _add_plan_argument(captions_export_parser)
+    captions_export_parser.add_argument(
+        "--format",
+        required=True,
+        choices=SUBTITLE_FORMATS,
+        help="formato do arquivo de legenda: srt ou vtt",
+    )
+    captions_export_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        default=argparse.SUPPRESS,
+        help="retorna o resultado estruturado em JSON pelo stdout",
+    )
+    # Grupo `source`: porta de entrada permissiva (MEDIA-03), que converte qualquer mídia decodificável numa fonte
+    # do contrato em `sources/derived/`.
+    source_parser = subparsers.add_parser(
+        "source",
+        help="converte arquivos de qualquer formato em fontes aceitas pelo editor",
+        description="operações sobre arquivos de fonte antes do plano",
+    )
+    _add_json_argument(source_parser)
+    source_subparsers = source_parser.add_subparsers(
+        dest="source_command",
+        title="operações de fonte",
+        metavar="OPERATION",
+    )
+    normalize_parser = source_subparsers.add_parser(
+        "normalize",
+        help="cria sources/derived/<id> dentro do contrato a partir de qualquer mídia que o FFmpeg leia",
+        description=(
+            "converte vídeo, áudio ou imagem de qualquer formato decodificável numa cópia aceita pelo plano, "
+            "aplicando rotação, taxa constante e pixel quadrado; o original não é alterado"
+        ),
+    )
+    _add_workdir_argument(normalize_parser)
+    _add_source_id_argument(normalize_parser)
+    normalize_parser.add_argument("--input", required=True, help="arquivo local de mídia em qualquer formato")
+    normalize_parser.add_argument(
+        "--audio-stream",
+        type=int,
+        default=0,
+        help="faixa de áudio usada, contando a partir de 0 entre as faixas de áudio (padrão: 0)",
+    )
+    _add_json_argument(normalize_parser)
     # Grupo `proxy`: cache explícito de proxies leves usado só pela preview (spec da phase 4, F2).
     proxy_parser = subparsers.add_parser(
         "proxy",
@@ -779,7 +908,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_json(success_envelope("analyze transcribe", result))
             return 0
 
+        if ((args.command == "extract" and args.extract_command == "frames") or args.command == "frames") and args.timeline:
+            plan = _resolved_plan(args)
+            result = extract_timeline_frames(
+                plan,
+                args.source_id if args.source_id is not None else timeline_source_id(plan),
+                timestamps=args.timestamps,
+                interval_seconds=args.interval_s,
+                start_seconds=args.start_s,
+                end_seconds=args.end_s,
+            )
+            write_json(success_envelope("extract frames", result))
+            return 0
+
         if (args.command == "extract" and args.extract_command == "frames") or args.command == "frames":
+            if args.plan is not None:
+                raise CliError(code="ARGUMENT_INVALID", message="--plan só pode ser usado com --timeline.",
+                               exit_code=EXIT_CODES["ARGUMENT"])
             result = extract_frames(
                 workdir=resolve_workdir(args.workdir),
                 source_id=effective_source_id(args.source_id, args.input),
@@ -810,6 +955,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (args.command == "render" and args.render_command == "full") or args.command == "full":
             result = render_full(_resolved_plan(args), accel=args.accel, quality=args.quality)
             write_json(success_envelope("render full", result))
+            return 0
+
+        if args.command == "render" and args.render_command == "captions":
+            result = export_captions(_resolved_plan(args), args.format)
+            write_json(success_envelope("render captions", result))
+            return 0
+
+        if args.command == "source" and args.source_command == "normalize":
+            result = normalize_source(
+                resolve_workdir(args.workdir),
+                args.input,
+                effective_source_id(args.source_id, args.input),
+                audio_stream=args.audio_stream,
+            )
+            write_json(success_envelope("source normalize", result))
             return 0
 
         if args.command == "proxy" and args.proxy_command == "build":

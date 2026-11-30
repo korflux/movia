@@ -143,7 +143,8 @@ from __future__ import annotations
 
 import bisect
 from contextlib import ExitStack, contextmanager
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
 from dataclasses import dataclass, field
 import errno
 import fnmatch
@@ -883,6 +884,37 @@ def _valid_entry(name: str, entry: object) -> bool:
     return False
 
 
+GAIN_PROGRESS_MIX = 0.6
+"""Fração do andamento da medição de sonoridade (S4) que cabe à passada que grava o mix (a que lê as fontes)."""
+
+GAIN_PROGRESS_ESTIMATE = 0.7
+"""Andamento quando a estimativa no PCM fica pronta e o áudio da revisão passa a tocar com ela (UI-04, 2.24.0)."""
+
+
+RMDIR_SETTLE_ATTEMPTS = 10
+"""Tentativas do `os.rmdir` final da limpeza do cache, a `RMDIR_SETTLE_S` uma da outra (meio segundo no total)."""
+
+RMDIR_SETTLE_S = 0.05
+
+
+def _rmdir_settling(target: Path) -> None:
+    """`os.rmdir` que espera a pasta assentar: no Windows um arquivo apagado continua listado enquanto outro processo
+    (antivírus, indexador) ainda o segura, e o `rmdir` logo depois do `unlink` falhava com "A pasta não está vazia"
+    (WinError 145) sem nada de fato na pasta (registros de 2026-11-15 e 2026-11-29). Só essa falha é repetida, por meio
+    segundo; arquivo alheio que continua lá esgota as tentativas e a falha propaga como antes.
+    """
+
+    for attempt in range(RMDIR_SETTLE_ATTEMPTS):
+        try:
+            os.rmdir(target)
+            return
+        except OSError as error:
+            not_empty = error.errno == errno.ENOTEMPTY or getattr(error, "winerror", None) == 145
+            if not not_empty or attempt == RMDIR_SETTLE_ATTEMPTS - 1:
+                raise
+            time.sleep(RMDIR_SETTLE_S)
+
+
 def _proxy_entry_key(source_key: tuple[str, int, int]) -> str:
     """Chave de manifesto do proxy automático: o SHA-256 da validade da fonte (caminho, tamanho, `mtime_ns`)."""
     return hashlib.sha256(json.dumps(list(source_key), ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -1295,7 +1327,7 @@ def _clean_tree_locked(root: Path, *, preserve_unproven: bool) -> dict[str, int 
         original = marker.read_bytes()
         os.unlink(marker)
         try:
-            os.rmdir(target)
+            _rmdir_settling(target)
         except OSError:
             # `xb` cria exclusivo e falha se o nome já existe (link posto no lugar do `.owner` não é seguido nem truncado);
             # qualquer falha daqui fica em segundo plano e quem propaga é o `OSError` do `rmdir`, sem mascará-lo.
@@ -1494,6 +1526,12 @@ class ReviewManager:
         self._gains: dict[str, _GainEntry] = {}
         self._gain_jobs: dict[str, tuple[Session, str, threading.Event]] = {}
         self._gain_retry_at: dict[str, float] = {}
+        self._gain_plans: dict[str, str | None] = {}  # chave do ganho -> plano a que a medição em curso serve
+        # Andamento da medição em curso por chave de ganho, de 0 a 1 (S4): só cresce, e some quando a medição termina.
+        self._gain_progress: dict[str, float] = {}
+        # Ganho provisório da medição em curso por chave (UI-04, 2.23.0): a estimativa no PCM, servida no áudio ao vivo
+        # enquanto o AAC confirma. Só em memória (nunca vai ao `.gain` nem ao áudio persistido) e some com o job.
+        self._gain_provisional: dict[str, float] = {}
         self._active_paths: dict[Path, int] = {}
         # Janelas que `video()` acabou de devolver, até quando (relógio do gerenciador) valem como "em uso" para o descarte.
         self._served_until: dict[Path, float] = {}
@@ -1525,6 +1563,10 @@ class ReviewManager:
         self._preload_dropped: set[tuple[str, str, str, str, int]] = set()
         self._preload_retry_at: dict[str, float] = {}
         self._episodes: dict[tuple[str, str, str], _Episode] = {}
+        # Índice de pacotes das fontes (`live.build_packet_index`): uma thread por vez indexa as fontes de vídeo que a versão
+        # exibida lê, e uma fonte que falhou só é tentada de novo depois de `PRELOAD_RETRY_S`.
+        self._index_thread: threading.Thread | None = None
+        self._index_retry_at: dict[str, float] = {}
         self._adopt_persisted()
 
     def _adopt_persisted(self) -> None:
@@ -2006,8 +2048,19 @@ class ReviewManager:
             if abandoned is not None and abandoned():
                 raise playback.playback_failed()
 
-        return self._start_when_free(lease, "review-audio-" + lease.token, arguments, check=check,
+        return self._start_when_free(lease, playback.review_audio_kind(lease.token), arguments, check=check,
                                      background=lambda: False, stderr_pipe=True, replace=True)
+
+    def audio_superseded(self, lease: Lease, child: Any) -> bool:
+        """O encoder do áudio deste pedido foi substituído por um pedido mais novo do mesmo vínculo.
+
+        `start_audio` abre o áudio com `replace=True`: o pedido novo mata o encoder do anterior e fica com o tipo
+        `review-audio-<vínculo>`. O pedido velho então vê o próprio encoder morrer, o que não é falha dele nem do FFmpeg;
+        quem o atende usa isto para não responder 500 (erro do servidor) a um pedido que já foi trocado (busca do cursor,
+        nova tentativa da página). Falso quando o encoder ainda é o registrado, ou seja, quando ele morreu sozinho.
+        """
+
+        return not lease.session.slots.holds(playback.review_audio_kind(lease.token), child)
 
     def _cursor_waiting(self, session: Session) -> bool:
         """Há algo do cursor (janela ou áudio) esperando vaga nesta sessão; chamar com a trava do manager."""
@@ -2168,7 +2221,9 @@ class ReviewManager:
                     del self._requests[request.key]
 
     def close(self, session: Session, token: str, *, expired_before: float | None = None) -> None:
-        """Libera uma página e, sem vínculos restantes, cancela o preparo em andamento; o cache em disco persiste."""
+        """Libera uma página e, sem vínculos restantes, cancela o preparo em andamento; o cache em disco persiste.
+
+        A medição de sonoridade fica fora do cancelamento (erro B, phase 19): termina mesmo sem página aberta."""
         with self._lock:
             lease = self._leases.get(token)
             if lease is None:
@@ -2179,7 +2234,7 @@ class ReviewManager:
             if expired_before is not None and lease.last_seen >= expired_before:
                 return
             del self._leases[token]
-            session.slots.cancel("review-audio-" + token)
+            session.slots.cancel(playback.review_audio_kind(token))
             for key, users in self._job_users.items():
                 users.pop(token, None)
                 if not users and key[0] == session.identifier:
@@ -2201,8 +2256,10 @@ class ReviewManager:
             for job, _ in jobs:
                 if job[0] == session.identifier:
                     session.slots.cancel(_job_kind(job), abandoned=True)
-            auto_jobs = (list(self._auto_jobs.values()) + list(self._audio_jobs.values())
-                         + list(self._gain_jobs.values()))
+            # A medição de sonoridade (`_gain_jobs`) NÃO é cancelada aqui: é a mais cara do cache (minutos por passada) e
+            # a página que fecha costuma reabrir logo em seguida (recarga do plano); ela segue enquanto o plano que a pediu
+            # tiver essa chave (`_gain_wanted`) e deixa as passadas prontas no `.gain` da chave (`loudness.encode_partial`).
+            auto_jobs = list(self._auto_jobs.values()) + list(self._audio_jobs.values())
             for owner, kind, _ in auto_jobs:
                 owner.slots.cancel(kind)
         for _, event in jobs:
@@ -2254,7 +2311,7 @@ class ReviewManager:
                      (lease.snapshot.plan_sha256, lease.snapshot.sources_fingerprint) !=
                      (currents[lease.plan].plan_sha256, currents[lease.plan].sources_fingerprint)]
             for lease in stale:
-                lease.session.slots.cancel("review-audio-" + lease.token)
+                lease.session.slots.cancel(playback.review_audio_kind(lease.token))
             for key, users in self._job_users.items():
                 if (key[1], key[2]) not in versions:
                     owner = next((lease.session for lease in self._leases.values() if lease.session.identifier == key[0]), None)
@@ -2276,16 +2333,20 @@ class ReviewManager:
                     owner.slots.cancel(kind)
             # O ganho tem a chave do áudio e o mesmo critério: só a medição de um áudio que nenhuma versão usa é cancelada.
             for key, (owner, kind, _) in self._gain_jobs.items():
-                if key not in current_audios:
+                if key not in current_audios and not self._gain_current(key):
                     owner.slots.cancel(kind)
 
     def shutdown(self) -> None:
-        """Descarta todos os vínculos e encerra a pré-carga; o cache em disco persiste para a próxima abertura."""
+        """Descarta todos os vínculos e encerra a pré-carga e a indexação das fontes; o cache em disco persiste para a próxima abertura."""
         self._preload_stop.set()
         self._preload_wake.set()
         thread = self._preload_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
+        live.stop_packet_index_builds()
+        indexer = self._index_thread
+        if indexer is not None and indexer is not threading.current_thread():
+            indexer.join(timeout=5)
         with self._lock:
             self._leases.clear()
             self._settle_if_unused()
@@ -2340,6 +2401,25 @@ class ReviewManager:
         info = os.stat(record["path"])
         return str(record["path"]), info.st_size, info.st_mtime_ns
 
+    def _proxy_for(self, record: Mapping[str, Any]) -> Path | None:
+        """Proxy de integridade comprovada da fonte de vídeo: o explícito válido ou o automático próprio; `None` sem nenhum.
+
+        Fonte única da escolha do proxy para as janelas (`_read_paths`) e para a tira do modo Fonte (`overview_read`).
+        Chamar com a trava: o automático servido renova o uso e o inservível é descartado.
+        """
+        source = Path(record["path"])
+        explicit = proxy.lookup_proxy(self.root, str(record["id"]), source)
+        if explicit.state == "valid" and explicit.sha256 is not None and _valid_cached_file(explicit.path, explicit.sha256):
+            return explicit.path
+        key = self._source_key(dict(record))
+        automatic = self._auto.get(key)
+        if automatic and _owned_cache_file(automatic[0], automatic[1]):
+            self._auto[key] = (automatic[0], automatic[1], self._clock())
+            return automatic[0]
+        if automatic:
+            self._discard_unservable(self._auto, key, automatic[0])
+        return None
+
     def _read_paths(self, lease: Lease, source_ids: set[str]) -> dict[str, Path]:
         """Reusa somente proxies cuja integridade esteja comprovada; senão usa a fonte original."""
         if lease.resolution == "full":
@@ -2348,20 +2428,40 @@ class ReviewManager:
         for record in lease.snapshot.validation["sources"]:
             if record.get("kind") != "video" or record["id"] not in source_ids:
                 continue
-            source = Path(record["path"])
-            explicit = proxy.lookup_proxy(self.root, str(record["id"]), source)
-            if explicit.state == "valid" and explicit.sha256 is not None:
-                if _valid_cached_file(explicit.path, explicit.sha256):
-                    selected[str(record["id"])] = explicit.path
-                    continue
-            key = self._source_key(record)
-            automatic = self._auto.get(key)
-            if automatic and _owned_cache_file(automatic[0], automatic[1]):
-                selected[str(record["id"])] = automatic[0]
-                self._auto[key] = (automatic[0], automatic[1], self._clock())
-            elif automatic:
-                self._discard_unservable(self._auto, key, automatic[0])
+            path = self._proxy_for(record)
+            if path is not None:
+                selected[str(record["id"])] = path
         return selected
+
+    @contextmanager
+    def overview_read(self, record: Mapping[str, Any]) -> Iterator[tuple[Path | None, bool]]:
+        """`(proxy, gpu)` para gerar a tira de quadros da fonte (modo Fonte): o proxy fica marcado em uso até o fim.
+
+        A tira do original HEVC de 10 bits leva de 7 a 17 s na CPU por fonte de 2 a 4 min; do proxy de 720p, cerca de 1 s,
+        e com NVDEC, 2 a 3 s (medição de 2026-11-29 no S04E52). O proxy marcado em `_active_paths` não é descartado pelo
+        teto nem pela pressão enquanto o FFmpeg o lê. `gpu` diz se a GPU pode ser tentada quando não há proxy.
+        """
+        with self._lock:
+            path = self._proxy_for(record) if record.get("kind") == "video" else None
+            if path is not None:
+                self._active_paths[path] = self._active_paths.get(path, 0) + 1
+        try:
+            yield path, path is None and self._gpu_usable()
+        finally:
+            if path is not None:
+                with self._lock:
+                    count = self._active_paths[path] - 1
+                    if count:
+                        self._active_paths[path] = count
+                    else:
+                        del self._active_paths[path]
+                        if path in self._retired_paths:
+                            self._retire_path(path)
+                    self._settle_if_unused()
+
+    def gpu_failed(self) -> None:
+        """Uma tentativa de GPU de fora do gerenciador (a tira do modo Fonte) falhou: mesma pausa de `_gpu_failed`."""
+        self._gpu_failed()
 
     def _retire_path(self, path: Path) -> None:
         """Descarta só derivado próprio que não está sendo lido por um render."""
@@ -2437,7 +2537,7 @@ class ReviewManager:
                 if len(self._auto_jobs) >= limit:
                     return
                 record = records.get(source_id)
-                if record is None or not proxy._is_eligible(record):
+                if record is None or not proxy.is_review_eligible(record):
                     continue
                 source = Path(record["path"])
                 explicit = proxy.lookup_proxy(self.root, str(record["id"]), source)
@@ -2460,11 +2560,14 @@ class ReviewManager:
         que falha por conta própria ou saída reprovada na verificação (pacotes, `start_time`, duração, codec, formato
         de pixel) põe a GPU em pausa e refaz a fonte em `libx264`, com os argumentos de sempre. Sem GPU, a CPU vai direto
         e sem erro. O proxy só é publicado depois de passar na mesma verificação em qualquer das duas.
+
+        Fonte com alfa (MEDIA-02, 2.24.0) vira ProRes 4444 com alfa, só pela CPU (`proxy._ffmpeg_arguments(alpha=True)`).
         """
         temporary = None
         temporary_identity = None
+        alpha = bool(record.get("video_alpha"))
         try:
-            modes = ["gpu", "cpu"] if self._gpu_usable() else ["cpu"]
+            modes = ["gpu", "cpu"] if self._gpu_usable() and not alpha else ["cpu"]
             with self._lock:
                 if not self._has_users(lease):
                     return
@@ -2487,7 +2590,8 @@ class ReviewManager:
             while True:
                 # Sem vaga o proxy espera na fila, sem erro; fundo puro, nunca toma a vaga do cursor.
                 child = self._start_when_free(lease, kind,
-                                              proxy._ffmpeg_arguments(source, temporary, gpu=modes[0] == "gpu"),
+                                              proxy._ffmpeg_arguments(source, temporary, gpu=modes[0] == "gpu",
+                                                                      alpha=alpha),
                                               check=check, background=lambda: True, stderr_pipe=True)
                 errors = bytearray()
                 def drain_errors() -> None:
@@ -2510,7 +2614,7 @@ class ReviewManager:
                 if code == 0:
                     try:
                         proxy._verify_proxy(proxy._probe_video_stream(source, duration),
-                                            proxy._probe_video_stream(temporary, duration))
+                                            proxy._probe_video_stream(temporary, duration), alpha=alpha)
                     except proxy._ProxyFailure:
                         if modes[0] == "gpu":
                             # Saída da GPU reprovada: a fonte é refeita na CPU, que tem a verificação de sempre.
@@ -2637,28 +2741,52 @@ class ReviewManager:
             self._gains[key] = _GainEntry(path, gain, self._clock(), (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
         return gain
 
-    def audio_gain(self, snapshot: PlanSnapshot) -> tuple[bool, float | None]:
+    def audio_gain(self, snapshot: PlanSnapshot, *, provisional: bool = True) -> tuple[bool, float | None]:
         """`(pronto, ganho em dB)` do áudio da versão: o que o servidor aplica ao grafo de áudio que serve.
 
         `(True, None)` quando o plano não normaliza (ou não tem áudio audível): nada a aplicar, o grafo é o de sempre. Com
-        normalização, `(True, ganho)` quando o ganho da full já foi medido e `(False, None)` enquanto não foi: a decisão 14
-        da phase 15 manda não servir áudio com volume diferente do da full, então o servidor o serve mudo até a medição
-        terminar (a pré-carga a lança primeiro, `_preload_pass`) e a página o pede de novo, sem recarregar.
+        normalização, `(True, ganho)` quando o ganho da full já foi medido; antes disso, com `provisional`, `(True,
+        estimativa)` desde que a medição em curso tenha a estimativa no PCM (UI-04, 2.23.0: o áudio ao vivo toca com ela
+        enquanto o AAC confirma), e `(False, None)` antes dela, quando o servidor serve o áudio mudo e a página o pede de
+        novo, sem recarregar. `provisional=False` é o do áudio persistido (`_build_audio`), que fica sob a chave do áudio
+        e por isso só pode levar o ganho final.
         """
         key = self._gain_needed_key(snapshot)
         if key is None:
             return True, None
         gain = self._gain_lookup(key)
-        return (gain is not None), (None if gain is None else gain.gain_db)
+        if gain is not None:
+            return True, gain.gain_db
+        if provisional:
+            with self._lock:
+                estimate = self._gain_provisional.get(key)
+            if estimate is not None:
+                return True, estimate
+        return False, None
 
     def gain_pending(self, snapshot: PlanSnapshot) -> bool:
         """O plano normaliza, tem áudio audível e o ganho dele ainda não foi medido (o áudio está mudo)."""
         key = self._gain_needed_key(snapshot)
         return key is not None and self._gain_lookup(key) is None
 
+    def _gain_current(self, key: str) -> bool:
+        """A vigente do plano que pediu a medição em curso desta chave ainda tem essa chave de áudio; chamar com a trava.
+
+        É o que mantém a medição viva depois de a última página fechar (`close`): sem vínculo nada é "exibido", mas o plano
+        não mudou e a próxima abertura precisa do ganho. Plano que mudou, ficou inválido ou saiu do trabalho encerra a
+        medição como antes.
+        """
+        if key not in self._gain_plans:
+            return False
+        current = self._current_or_none(self._gain_plans[key])
+        return current is not None and self._audio_key_of(current) == key
+
     def _gain_wanted(self, key: str) -> bool:
-        """Alguma versão exibida usa o áudio (e portanto o ganho) desta chave; chamar com a trava."""
-        return key in self._displayed()[2]
+        """Alguma versão exibida usa o áudio (e portanto o ganho) desta chave, ou o plano da medição em curso ainda a tem.
+
+        Chamar com a trava.
+        """
+        return key in self._displayed()[2] or self._gain_current(key)
 
     def _schedule_gain(self, lease: Lease, key: str) -> None:
         """Abre o job que mede o ganho de normalização da chave, um por chave; chamar com a trava do manager.
@@ -2672,10 +2800,12 @@ class ReviewManager:
         kind = "review-gain-" + key
         event = threading.Event()
         self._gain_jobs[key] = (lease.session, kind, event)
+        self._gain_plans[key] = lease.plan
         try:
             threading.Thread(target=self._build_gain, args=(lease, key, kind, event), daemon=True).start()
         except RuntimeError:
             del self._gain_jobs[key]
+            self._gain_plans.pop(key, None)
             event.set()
 
     def _build_gain(self, lease: Lease, key: str, kind: str, event: threading.Event) -> None:
@@ -2700,11 +2830,31 @@ class ReviewManager:
                 if not self._gain_wanted(key):
                     raise playback.playback_failed()
 
+            runs = [0]
+            # Passadas depois do mix, contadas por fase (UI-04): antes da estimativa e depois dela, na confirmação do AAC.
+            phase = {"estimated": False, "passes": 0}
+
+            def advance(value: float) -> None:
+                """Andamento da medição (S4), que só cresce: a página mostra o percentual na barra de estado."""
+                with self._lock:
+                    self._gain_progress[key] = max(self._gain_progress.get(key, 0.0), min(0.99, value))
+
             def run(arguments: list[str], duration_seconds: float) -> str:
-                """Uma passada do FFmpeg da medição numa vaga da sessão; devolve o `stderr` (o relatório do `ebur128`)."""
+                """Uma passada do FFmpeg da medição numa vaga da sessão; devolve o `stderr` (o relatório do `ebur128`).
+
+                A primeira passada é sempre a que grava o mix (`loudness.measure_gain` lê as fontes antes de qualquer
+                medição) e é a demorada: só nela o FFmpeg recebe `-progress pipe:2`, que não muda o áudio, e o `out_time_us`
+                dela vale 0 a `GAIN_PROGRESS_MIX` do andamento (S4). As passadas da estimativa aproximam o andamento de
+                `GAIN_PROGRESS_ESTIMATE` sem chegar a ele, a estimativa pronta o leva até lá (o áudio entra, UI-04) e as
+                passadas do AAC aproximam o resto de 99%; o fim vem quando o ganho é publicado. Assim o percentual alto só
+                aparece com o áudio já tocando. O relatório das passadas medidas não recebe linha de progresso.
+                """
                 timeout = max(60.0, min(14_400.0, duration_seconds * 8 + 30))
+                first = runs[0] == 0
+                runs[0] += 1
+                command = ["-progress", "pipe:2", *arguments] if first else arguments
                 while True:
-                    child = self._start_when_free(lease, kind, arguments, check=check, background=lambda: False,
+                    child = self._start_when_free(lease, kind, command, check=check, background=lambda: False,
                                                   stderr_pipe=True)
                     timer = threading.Timer(timeout, playback.kill_process, args=(child,))
                     timer.daemon = True
@@ -2712,7 +2862,19 @@ class ReviewManager:
                     try:
                         assert child.stderr is not None
                         with child.stderr:
-                            report = child.stderr.read()
+                            if first:
+                                lines = []
+                                for line in child.stderr:
+                                    if line.startswith(b"out_time_us=") and duration_seconds > 0:
+                                        try:
+                                            advance(GAIN_PROGRESS_MIX * min(1.0, int(line[12:].strip()) / 1e6 / duration_seconds))
+                                        except ValueError:
+                                            pass
+                                    else:
+                                        lines.append(line)
+                                report = b"".join(lines)
+                            else:
+                                report = child.stderr.read()
                         child.wait(timeout=60)
                         code = child.returncode
                     finally:
@@ -2720,12 +2882,49 @@ class ReviewManager:
                         playback.finalize_process(child)
                         lease.session.slots.release(kind, child)
                     if code == 0:
+                        if first:
+                            advance(GAIN_PROGRESS_MIX)
+                        else:
+                            phase["passes"] += 1
+                            low, high = ((GAIN_PROGRESS_ESTIMATE, 0.99) if phase["estimated"]
+                                         else (GAIN_PROGRESS_MIX, GAIN_PROGRESS_ESTIMATE - 0.01))
+                            advance(low + (high - low) * (1 - 0.5 ** phase["passes"]))
                         return report.decode("utf-8", errors="replace")
                     if lease.session.slots.was_preempted(child):
                         continue
                     raise playback.playback_failed()
 
-            gain = loudness.measure_gain(snapshot.document, snapshot.validation, layout, run)
+            # Passadas de uma medição interrompida (sessão descartada, plano regravado e desfeito, servidor reiniciado): ficam
+            # no `.gain` da chave como registro parcial, que `decode_gain` recusa como ganho. A malha refaz só o que falta.
+            try:
+                saved = gain_cache_load(self.root, key)
+            except (CliError, OSError):
+                saved = None
+            resume = None if saved is None else loudness.decode_partial(saved)
+
+            def remember(samples: list[loudness.Measurement]) -> None:
+                """Grava as passadas prontas no `.gain` da chave; melhor esforço, falha de gravação só perde o retorno."""
+                try:
+                    with self._lock:
+                        if self._gain_wanted(key):
+                            gain_cache_store(self.root, key, loudness.encode_partial(samples), guard=self._guard_unlink)
+                except (CliError, OSError):
+                    pass
+
+            def estimated(gain_db: float) -> None:
+                """Publica a estimativa como ganho provisório da chave (UI-04): o áudio ao vivo sai com ela até o final."""
+                with self._lock:
+                    if self._gain_wanted(key):
+                        self._gain_provisional[key] = gain_db
+                phase["estimated"], phase["passes"] = True, 0
+                advance(GAIN_PROGRESS_ESTIMATE)
+
+            try:
+                gain = loudness.measure_gain(snapshot.document, snapshot.validation, layout, run, resume=resume,
+                                             on_measure=remember, on_estimate=estimated)
+            finally:
+                with self._lock:
+                    self._gain_progress.pop(key, None)
             if gain is None:
                 return
             payload = loudness.encode_gain(gain)
@@ -2741,17 +2940,23 @@ class ReviewManager:
             self._preload_wake.set()
         except CliError as error:
             with self._lock:
+                # A medição falhou: o áudio volta a sair mudo antes de o erro ficar visível (nunca sem o ganho que a full terá).
+                self._gain_provisional.pop(key, None)
                 if "espaço" in error.message:
                     self._storage_error = error
                 elif self._gain_wanted(key):
                     self._gain_retry_at[key] = self._clock() + PRELOAD_RETRY_S
         except (OSError, ValueError, subprocess.TimeoutExpired):
             with self._lock:
+                self._gain_provisional.pop(key, None)
                 if self._gain_wanted(key):
                     self._gain_retry_at[key] = self._clock() + PRELOAD_RETRY_S
         finally:
             with self._lock:
                 self._gain_jobs.pop(key, None)
+                self._gain_plans.pop(key, None)
+                # Depois da publicação do final (ou da falha): sem intervalo em que nenhum dos dois ganhos exista.
+                self._gain_provisional.pop(key, None)
                 event.set()
                 self._settle_if_unused()
             self._preload_wake.set()
@@ -2807,7 +3012,7 @@ class ReviewManager:
                 if not self._audio_wanted(key):
                     return
                 snapshot = lease.snapshot
-                ready, gain_db = self.audio_gain(snapshot)
+                ready, gain_db = self.audio_gain(snapshot, provisional=False)
                 if not ready:
                     return  # o ganho da full ainda não foi medido: a pré-carga lança a medição antes e acorda este job depois
                 render = live.prepare_review_audio(self.root, snapshot.document, snapshot.validation, 0.0, gain_db)
@@ -3253,7 +3458,7 @@ class ReviewManager:
         needing = []
         for source_id in ordered:
             record = records.get(source_id)
-            if record is None or not proxy._is_eligible(record):
+            if record is None or not proxy.is_review_eligible(record):
                 continue
             try:
                 explicit = proxy.lookup_proxy(self.root, source_id, Path(record["path"]))
@@ -3268,6 +3473,46 @@ class ReviewManager:
             needing.append(source_id)
         return tuple(needing)
 
+    def _schedule_packet_indexes(self, lease: Lease) -> None:
+        """Indexa em segundo plano as fontes de vídeo que as janelas da versão exibida leem (`live.build_packet_index`).
+
+        Com o índice pronto, o preparo de cada janela (`live.prepare_review_video`) acha o primeiro quadro de cada segmento
+        e o quadro-chave por busca em memória, em vez de um FFprobe por segmento: 0,9 s com 4 cortes e 4,3 s com 120 por
+        janela fria, medido em 2026-11-28 (`docs/estudo-velocidade-revisao.md`). Fontes: o original de cada fonte de vídeo
+        e, nas frações, o proxy válido que a janela lê (`_read_paths`). Uma thread por vez, uma fonte por vez, fora da trava
+        do gerenciador e das vagas de FFmpeg da sessão (o FFprobe lê pacotes sem decodificar); enquanto o índice não fica
+        pronto a janela usa as sondagens de sempre, então o pedido do cursor nunca espera por ele. Só a pré-carga chama
+        (o servidor); o gerenciador sem pré-carga e as chamadas diretas a `live` nunca indexam. `shutdown` encerra a
+        passada em andamento (`live.stop_packet_index_builds`).
+
+        ponytail: o índice vive na memória do processo do servidor, então cada `ui start` indexa de novo (cerca de 0,5 s por
+        minuto de fonte 4K); persistir no cache da revisão, com posse e manifesto, se reabrir episódios longos pesar.
+        """
+
+        with self._lock:
+            if self._index_thread is not None and self._index_thread.is_alive():
+                return
+            records = [record for record in lease.snapshot.validation["sources"] if record.get("kind") == "video"]
+            paths = [Path(record["path"]) for record in records]
+            paths.extend(self._read_paths(lease, {str(record["id"]) for record in records}).values())
+            now = self._clock()
+            pending = [path for path in dict.fromkeys(paths)
+                       if live.ready_packet_index(path) is None and self._index_retry_at.get(str(path), 0.0) <= now]
+            if not pending:
+                return
+
+            def run() -> None:
+                """Indexa uma fonte por vez até acabar a lista ou o gerenciador encerrar."""
+                for path in pending:
+                    if self._preload_stop.is_set():
+                        return
+                    if not live.build_packet_index(path):
+                        with self._lock:
+                            self._index_retry_at[str(path)] = self._clock() + PRELOAD_RETRY_S
+
+            self._index_thread = threading.Thread(target=run, name="editor-review-index", daemon=True)
+            self._index_thread.start()
+
     def _preload_pass(self) -> bool:
         """Uma passada da fila: ordena o episódio em volta do cursor e abre o que cabe nas vagas de fundo.
 
@@ -3275,7 +3520,8 @@ class ReviewManager:
         intervalo da próxima. Ordem do trabalho (A3, decisão 2):
         1. a primeira vaga de fundo é de uma janela (a mais perto do cursor que falta), para o episódio andar sempre;
         2. proxies das fontes na ordem em que a montagem as usa a partir do cursor, até o limite de proxies e as vagas;
-        3. janelas pelo que sobrar.
+        3. janelas pelo que sobrar. Nas frações, a janela adiantada (fora da posição do cursor) que leria uma fonte com proxy
+           automático em preparo espera por ele, também na primeira vaga (2.18.0).
         Com a vaga cheia e uma janela melhor esperando, sai o job de pré-carga mais longe do cursor (a agulha foi movida):
         primeiro o que ainda espera vaga, sem custo de codificação (o preparo do render, `live.prepare_review_video`, já
         foi pago e se perde: só o ffprobe dele levou 0,12 a 0,33 s por janela no S04E41, medido no passo 4b), depois o
@@ -3286,6 +3532,7 @@ class ReviewManager:
             lease = self._preload_target()
         if lease is None:
             return False
+        self._schedule_packet_indexes(lease)
         episode = self._episode(lease)
         if episode is None:
             return False
@@ -3316,7 +3563,7 @@ class ReviewManager:
             free = PRELOAD_BACKGROUND_SLOTS - self._background_jobs(session)
             # Phase 15 (A29, decisão 14): a medição do ganho de normalização é a PRIMEIRA tarefa lançada, antes de qualquer
             # janela ou do áudio persistido. Ela não retém o vídeo nem o scrub (não é secundária e o cursor tem duas vagas
-            # além dela), e enquanto dura o áudio fica mudo (`audio_gain`).
+            # além dela), e enquanto dura o áudio fica mudo até a estimativa e depois sai com ela (`audio_gain`, UI-04).
             gain_key = self._gain_needed_key(snapshot)
             gain_pending = gain_key is not None and self._gain_lookup(gain_key) is None
             if (gain_pending and free > 0 and gain_key not in self._gain_jobs
@@ -3342,6 +3589,15 @@ class ReviewManager:
                             victim = candidate
                 if victim is not None:
                     self._drop_preload(lease, victim)
+            # Proxy antes das janelas (2.18.0): nas frações, uma janela adiantada que leria o original de uma fonte cujo proxy
+            # está sendo feito espera por ele, inclusive para a primeira vaga. Ela continuaria válida depois do proxy, mas
+            # decodificar o original em 4K levava cerca de 4,4 s por janela contra 0,5 s pelo proxy
+            # (`docs/estudo-velocidade-revisao.md`) e ainda tomava a vaga que faria o proxy andar. A janela do cursor
+            # (posição 0 da fila) e o pedido do navegador não esperam; um proxy que falhou sai de `_auto_jobs` e libera as
+            # janelas para o original.
+            awaiting = self._sources_awaiting_proxy(lease) if lease.resolution != "full" else frozenset()
+            held = [item for item in pending if item[0] != 0 and awaiting.intersection(item[1].needed)]
+            pending = [item for item in pending if item[0] == 0 or not awaiting.intersection(item[1].needed)]
             if pending and not self._background_windows(session) and free > 0:
                 self._start_preload_window(lease, pending.pop(0)[1])
                 free -= 1
@@ -3362,10 +3618,32 @@ class ReviewManager:
                     limit = AUTO_PROXY_PARALLEL_GPU if gpu else AUTO_PROXY_PARALLEL_CPU
                     self._schedule_proxy(lease, needing, limit=min(limit, before + free))
                     free -= len(self._auto_jobs) - before
+            # O proxy agendado nesta passada também segura as janelas adiantadas que ainda não saíram.
+            awaiting = self._sources_awaiting_proxy(lease) if lease.resolution != "full" else frozenset()
+            held += [item for item in pending if item[0] != 0 and awaiting.intersection(item[1].needed)]
+            pending = [item for item in pending if item[0] == 0 or not awaiting.intersection(item[1].needed)]
             while pending and free > 0:
                 self._start_preload_window(lease, pending.pop(0)[1])
                 free -= 1
-            return waiting or bool(needing) or bool(self._auto_jobs) or audio_pending or gain_pending
+            return (waiting or bool(needing) or bool(self._auto_jobs) or audio_pending or gain_pending
+                    or bool(held))
+
+    def _sources_awaiting_proxy(self, lease: Lease) -> frozenset[str]:
+        """`source_id` das fontes do vínculo com proxy automático em preparo agora (`_auto_jobs`); chamar com o lock.
+
+        Fonte sumida do disco (o `stat` de `_source_key` falha) não entra: ela não tem proxy a esperar.
+        """
+        awaiting = set()
+        for record in lease.snapshot.validation["sources"]:
+            if record.get("kind") != "video":
+                continue
+            try:
+                key = self._source_key(record)
+            except OSError:
+                continue
+            if key in self._auto_jobs:
+                awaiting.add(str(record["id"]))
+        return frozenset(awaiting)
 
     def status(self, lease: Lease, frame: int) -> dict[str, object]:
         """Regiões do episódio já prontas no cache (A2) e registro do cursor da página (A3).
@@ -3374,7 +3652,10 @@ class ReviewManager:
         navegador os converte pela mesma razão que a abertura informou. `preparing` diz se ainda há trabalho para este
         vínculo (janelas que faltam com a pré-carga ligada, ou proxy em preparo), o que mantém o navegador consultando.
         `measuring` (phase 15, decisão 14) diz que o plano normaliza e o ganho da full ainda não foi medido: a página mostra
-        o aviso "medindo sonoridade" e o áudio sai mudo (204) até a medição acabar, quando ela reabre o áudio sozinha.
+        o aviso de sonoridade. `gain_provisional` (UI-04, 2.23.0) diz que, nesse meio-tempo, o áudio ao vivo já sai com a
+        estimativa no PCM; antes dela ele sai mudo (204). `audio_gain_db` é o ganho que o áudio servido leva agora (o final,
+        a estimativa ou `None` sem normalização ou ainda mudo): quando a medição acaba, a página só reabre o áudio que já
+        tocava se o ganho final for outro.
         O quadro é conferido contra a duração da versão, e nada aqui cria derivado: quem prepara é a pré-carga, que a
         consulta apenas reordena.
         """
@@ -3398,11 +3679,19 @@ class ReviewManager:
             audio_key = self._audio_key_of(lease.snapshot)
             audio_pending = audio_key is not None and not self._audio_ready(audio_key)
             measuring = self.gain_pending(lease.snapshot)
+            gain_key = self._gain_needed_key(lease.snapshot) if measuring else None
+            progress = self._gain_progress.get(gain_key) if gain_key is not None else None
             preparing = self._preload and self._preload_thread is not None and (
                 ready < len(windows) or audio_pending or measuring
                 or any(owner is lease.session for owner, _, _ in self._auto_jobs.values()))
+        _, gain_db = self.audio_gain(lease.snapshot)
+        provisional = measuring and gain_db is not None
+        # `measuring_progress` (S4, 2.22.0): andamento da medição de 0 a 1 enquanto ela roda, `None` antes da primeira passada
+        # e fora da medição.
         return {"resolution": lease.resolution, "total": len(windows), "ready": ready, "ranges": ranges,
-                "preparing": bool(preparing), "measuring": measuring}
+                "preparing": bool(preparing), "measuring": measuring,
+                "measuring_progress": None if progress is None else round(progress, 3),
+                "gain_provisional": provisional, "audio_gain_db": gain_db}
 
     def video(self, lease: Lease, frame: int, *, priority: str = "foreground",
               abandoned: Callable[[], bool] | None = None, sink=None,

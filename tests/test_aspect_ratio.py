@@ -71,7 +71,7 @@ from editor.render.preview import (
     _validate_rendered_preview,
     render_preview,
 )
-from tests.support import remove_tree, require_tools
+from tests.support import remove_tree, require_tools, without_position_retiming
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -1067,7 +1067,8 @@ def graph_output_digests(
         raise AssertionError(result.stderr.decode(errors="replace"))
     video, pcm = video_output.read_bytes(), result.stdout
     return {
-        "filter_complex": hashlib.sha256(graph.filter_complex.encode("utf-8")).hexdigest(),
+        # Texto sem o timestamp refeito no posicionamento do áudio da 2.16.1; o PCM abaixo é o real.
+        "filter_complex": hashlib.sha256(without_position_retiming(graph.filter_complex).encode("utf-8")).hexdigest(),
         "video_framemd5": hashlib.sha256(video).hexdigest(),
         "pcm_s16le": hashlib.sha256(pcm).hexdigest(),
     }

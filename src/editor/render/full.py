@@ -7,7 +7,9 @@ from typing import Any
 
 from ..integrity.approval import verify_approval
 from ..plan.validation import (
+    attach_ducking_speech,
     check_source_ids,
+    source_warnings,
     load_validated_plan,
     read_workdir_plans,
     unreadable_plans_field,
@@ -76,6 +78,9 @@ def render_full(
         "full",
     )
     approval = verify_approval(plan, validation)
+    # Depois da barreira de aprovação (`APPROVAL_STALE` vence) e antes da medição e do render: com ducking, lê a fala da
+    # análise das fontes de voz (`ANALYSIS_REQUIRED`/`ANALYSIS_STALE`), sem gravar nada.
+    attach_ducking_speech(plan.root, document, validation)
 
     # O canvas da full é o que `plan validate` informou em `data.profile` (mesma função,
     # `schema.canvas_dimensions`): tamanho fixo de plataforma em 9:16, 1:1 e 4:5 e, no 16:9,
@@ -132,5 +137,7 @@ def render_full(
             **({} if gain is None else {"loudness": gain.envelope()}),
         },
         "decode": decode,
+        # Aditivo: os avisos das fontes pela regra única do `plan validate` (`source_warnings`); ausente sem aviso.
+        **({"warnings": warnings} if (warnings := source_warnings(validation["sources"])) else {}),
         **unreadable_plans_field(unreadable),
     }

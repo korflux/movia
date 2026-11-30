@@ -59,12 +59,24 @@ PROXY_VIDEO_ENCODER = "libx264"
 PROXY_PRESET = "veryfast"
 # 8 bits `yuv420p` mesmo para fonte HEVC 10 bits: a conversão acontece nesta codificação (`-pix_fmt`).
 PROXY_PIXEL_FORMAT = OUTPUT_PIXEL_FORMAT
+# Fonte em faixa cheia (`yuvj420p`, phase 21): o proxy, de CPU ou de GPU, mantém a faixa da fonte e o FFprobe o declara
+# `yuvj420p`. Não há conversão dupla: a faixa de TV sai na leitura, pelo `scale=in_range=pc:out_range=tv` do grafo, que lê o
+# registro da fonte (o proxy a herda). `_verify_proxy` aceita este formato só quando o original também o tem.
+PROXY_FULL_RANGE_PIXEL_FORMAT = "yuvj420p"
 # Só do proxy automático da revisão (`ui/review.py`): decode NVDEC, `scale_cuda` e NVENC. O `proxy build` da CLI nunca
 # os usa (`_ffmpeg_arguments` sem `gpu` é, byte a byte, o vetor de sempre) e eles não entram na versão dos parâmetros.
 # `cq 24` e `p3` seguem a equivalência medida em `render/preview.py` (cq 22 = crf 18 de SSIM): fica perto do `crf 20`.
 PROXY_GPU_ENCODER = "h264_nvenc"
 PROXY_GPU_PRESET = "p3"
 PROXY_GPU_CQ = 24
+# Proxy da revisão para fonte com alfa (MEDIA-02, 2.24.0): ProRes 4444 com alfa, no mesmo teto de 1280x720, só pela CPU
+# (a fonte com alfa nunca passa pelo NVDEC). Ler 5 s de camada caiu de 1,08 s para 0,27 s no S04E52, com o alfa a 63 dB
+# de PSNR médio contra o original reduzido. O contêiner é QuickTime (`mov`): o MP4 não aceita ProRes.
+PROXY_ALPHA_ENCODER = "prores_ks"
+PROXY_ALPHA_PROFILE = "4444"
+PROXY_ALPHA_PIXEL_FORMAT = "yuva444p10le"
+PROXY_ALPHA_DECODED_FORMATS = frozenset({"yuva444p10le", "yuva444p12le"})
+"""Formatos que o FFprobe informa para o ProRes 4444 com alfa gravado (o decoder do ProRes expõe 12 bits)."""
 MAX_METADATA_BYTES = 4 * 1024
 METADATA_FIELDS = frozenset(
     {
@@ -220,7 +232,7 @@ class _VideoStream:
     height: int
 
 
-def _ffmpeg_arguments(source: Path, staging: Path, *, gpu: bool = False) -> list[str]:
+def _ffmpeg_arguments(source: Path, staging: Path, *, gpu: bool = False, alpha: bool = False) -> list[str]:
     """Monta os argumentos estruturados do proxy (decisão 8) preservando os timestamps do original.
 
     O filtro reduz para caber em 1280x720 mantendo a proporção e dimensões pares; não há upscale
@@ -239,9 +251,22 @@ def _ffmpeg_arguments(source: Path, staging: Path, *, gpu: bool = False) -> list
     para 8 bits sem passar pela CPU) e o NVENC codifica com `-g 15` e `cq` no lugar do `crf`, mantendo cópia do áudio,
     `-copyts`, `-fps_mode passthrough` e `-enc_time_base demux`. O formato de pixel do arquivo (`yuv420p`) e a
     verificação são os mesmos do proxy de CPU, e quem usa a GPU refaz em `libx264` se ela falhar ou o proxy for reprovado.
+
+    `alpha` (só o proxy automático da revisão, fonte com `video_alpha`): ProRes 4444 com alfa (`PROXY_ALPHA_*`) em
+    QuickTime, sempre pela CPU (`gpu` é ignorado), com a mesma redução e os mesmos argumentos de tempo.
     """
 
     scale = f"{PROXY_MAX_WIDTH}:{PROXY_MAX_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    if alpha:
+        return [
+            "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-copyts",
+            "-i", str(source),
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", f"scale={scale}",
+            "-c:v", PROXY_ALPHA_ENCODER, "-profile:v", PROXY_ALPHA_PROFILE, "-pix_fmt", PROXY_ALPHA_PIXEL_FORMAT,
+            "-fps_mode", "passthrough", "-enc_time_base", "demux",
+            "-c:a", "copy", "-write_tmcd", "0", "-f", "mov", str(staging),
+        ]
     if gpu:
         return [
             "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-copyts",
@@ -361,18 +386,28 @@ def _probe_video_stream(path: Path, duration_seconds: float) -> _VideoStream:
     return measured
 
 
-def _verify_proxy(original: _VideoStream, proxy: _VideoStream) -> None:
-    """Exige mesma contagem de pacotes, `start_time` até 1 ms e duração até um quadro (decisão 9)."""
+def _verify_proxy(original: _VideoStream, proxy: _VideoStream, *, alpha: bool = False) -> None:
+    """Exige mesma contagem de pacotes, `start_time` até 1 ms e duração até um quadro (decisão 9).
+
+    O formato de pixel é `yuv420p`, ou `yuvj420p` quando o original é `yuvj420p` (faixa cheia mantida pelo proxy). Com
+    `alpha`, o proxy é ProRes com um formato de `PROXY_ALPHA_DECODED_FORMATS` (o alfa não pode ter sumido).
+    """
 
     if original.frame_rate is None:
         raise _ProxyFailure("STREAM_MISMATCH")
     frame_seconds = 1 / original.frame_rate
+    expected_pixel_format = (
+        PROXY_FULL_RANGE_PIXEL_FORMAT if original.pix_fmt == PROXY_FULL_RANGE_PIXEL_FORMAT else PROXY_PIXEL_FORMAT
+    )
+    if alpha:
+        format_ok = proxy.codec == "prores" and proxy.pix_fmt in PROXY_ALPHA_DECODED_FORMATS
+    else:
+        format_ok = proxy.codec == "h264" and proxy.pix_fmt == expected_pixel_format
     if (
         proxy.packets != original.packets
         or abs(proxy.start_time - original.start_time) > START_TIME_TOLERANCE_SECONDS
         or abs(proxy.duration - original.duration) > frame_seconds + 1e-9
-        or proxy.codec != "h264"
-        or proxy.pix_fmt != PROXY_PIXEL_FORMAT
+        or not format_ok
         or proxy.width > PROXY_MAX_WIDTH
         or proxy.height > PROXY_MAX_HEIGHT
         or proxy.width % 2
@@ -470,8 +505,8 @@ def _entry(
     return entry
 
 
-def _is_eligible(record: dict[str, Any]) -> bool:
-    """Decisão 8: só fonte de vídeo maior que 1280 de largura ou 720 de altura recebe proxy."""
+def _larger_than_proxy(record: dict[str, Any]) -> bool:
+    """Fonte de vídeo maior que 1280 de largura ou 720 de altura (decisão 8): só ela ganha algo com o proxy."""
 
     width = record.get("video_width")
     height = record.get("video_height")
@@ -481,6 +516,22 @@ def _is_eligible(record: dict[str, Any]) -> bool:
         and isinstance(height, int)
         and (width > PROXY_MAX_WIDTH or height > PROXY_MAX_HEIGHT)
     )
+
+
+def _is_eligible(record: dict[str, Any]) -> bool:
+    """Proxy explícito (`proxy build`, H.264): fonte maior que 1280x720 e sem alfa.
+
+    Fonte com alfa (MEDIA-02) não recebe o proxy explícito (`NOT_ELIGIBLE`): ele é H.264, sem alfa. Na revisão ela recebe
+    o proxy automático em ProRes 4444 com alfa (`is_review_eligible`, 2.24.0).
+    """
+
+    return _larger_than_proxy(record) and not record.get("video_alpha")
+
+
+def is_review_eligible(record: dict[str, Any]) -> bool:
+    """Proxy automático da revisão: fonte maior que 1280x720, com alfa (ProRes 4444) ou sem (H.264)."""
+
+    return _larger_than_proxy(record)
 
 
 def _require_libx264() -> None:

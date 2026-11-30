@@ -10,20 +10,29 @@
 // O mapeamento fonte para montagem (`montageTime`) repete a regra de `ui/usage.py`: linear, e a trilha em `loop` aponta
 // o começo da janela de áudio dela. Quem decide o que é uso é o servidor; aqui só se lê `source.uses`.
 
+import { overviewOf } from "./overview.js";
 import { enterContext, on, sourceById, sourceList, state } from "./store.js";
 import * as selection from "./selection.js";
 import { toast } from "./status.js";
 import { snap, snapBoundary, timecode } from "./timecode.js";
 
 const KIND_LABELS = { video: "vídeo", audio: "áudio" };
-const USE_PRIORITY = { segment: 0, layer: 1, audio: 2 }; // qual uso leva o Alt+clique quando vários cobrem o ponto
+const USE_PRIORITY = { segment: 0, layer: 1, audio: 2, track: 3 }; // qual uso leva o Alt+clique quando vários cobrem o ponto
 
 const dom = {
   modeInputs: document.querySelectorAll('#mode-group input[name="mode"]'),
   list: document.getElementById("source-list"),
   empty: document.getElementById("source-list-empty"),
+  count: document.getElementById("source-count"),
   select: document.getElementById("source-select"),
+  origin: document.getElementById("source-origin"),
+  originText: document.getElementById("source-origin-text"),
+  originBack: document.getElementById("source-origin-back"),
 };
+
+// Fonte aberta pelo duplo clique num bloco (P1): de qual bloco veio, onde ele começa e em que ponto da montagem o cursor
+// estava, para a faixa "Aberta pelo …" e o "Voltar para a montagem". Some quando a página sai dessa fonte.
+let origin = null; // { sourceId, name, start, montage }
 
 // --- Mapeamento entre a fonte e a montagem ---
 
@@ -66,6 +75,26 @@ export function openSource(sourceId, { at = 0, range = null } = {}) {
   if (range !== null) selection.selectRange(range.start, range.end, { exact: true });
 }
 
+/**
+ * Duplo clique num bloco (P1): abre a fonte como o "Ver fonte" e guarda de onde veio. `origin` traz o nome do bloco
+ * ("segmento 3"), o início dele na montagem e o cursor da montagem, ao qual o "Voltar para a montagem" retorna.
+ */
+export function openSourceFrom(sourceId, { at, range, origin: from }) {
+  if (sourceById(sourceId) === null) return;
+  origin = { sourceId, ...from };
+  openSource(sourceId, { at, range });
+  renderOrigin();
+}
+
+/** Faixa do topo do modo Fonte: aparece só enquanto a fonte aberta é a que o duplo clique abriu. */
+function renderOrigin() {
+  if (origin !== null && (state.mode !== "source" || state.sourceId !== origin.sourceId)) origin = null;
+  dom.origin.hidden = origin === null;
+  if (origin === null) return;
+  const rate = state.plan?.frame_rate;
+  dom.originText.textContent = `Aberta pelo ${origin.name} da montagem (${rate ? timecode(origin.start, rate) : ""})`;
+}
+
 /** "Ir para a montagem": volta ao modo Montagem com o cursor em `time` (segundos da montagem). */
 export function goToMontage(time) {
   const plan = state.plan;
@@ -103,7 +132,35 @@ function element(tag, className, text) {
   return node;
 }
 
-/** Linha da lista: ícone, `source_id`, tipo, duração e quantas vezes a fonte é usada, ou "Indisponível". */
+/**
+ * Miniatura da fonte (S2): um quadro da tira (`overview.js`), o do meio do primeiro trecho usado, ou o do meio da fonte.
+ * Fonte de áudio fica com o ícone; sem tira (ainda carregando, ou sem `createImageBitmap`) a miniatura fica vazia.
+ */
+function drawThumb(canvas, source) {
+  const strip = overviewOf(source.id)?.strip;
+  const context = canvas.getContext?.("2d");
+  if (!strip || !context) return;
+  const first = source.uses?.[0];
+  const at = first ? (first.source_in_s + first.source_out_s) / 2 : source.duration_s / 2;
+  const tile = Math.min(strip.tiles - 1, Math.max(0, Math.floor((at / Math.max(source.duration_s, 1e-3)) * strip.tiles)));
+  context.drawImage(strip.bitmap, tile * strip.tileWidth, 0, strip.tileWidth, strip.tileHeight, 0, 0, canvas.width, canvas.height);
+}
+
+/** Régua de aproveitamento (S1): a duração inteira com os trechos usados marcados na cor do tipo da fonte. */
+function usageRuler(source) {
+  const ruler = element("span", `source-ruler kind-${source.kind}`);
+  ruler.setAttribute("aria-hidden", "true");
+  const duration = Math.max(source.duration_s, 1e-3);
+  for (const use of source.uses ?? []) {
+    const mark = element("i", "");
+    mark.style.left = `${(use.source_in_s / duration) * 100}%`;
+    mark.style.width = `${Math.max(0.5, ((use.source_out_s - use.source_in_s) / duration) * 100)}%`;
+    ruler.append(mark);
+  }
+  return ruler;
+}
+
+/** Linha da lista: miniatura, ícone, `source_id`, tipo, duração e quantas vezes a fonte é usada (ou "Indisponível") e a régua. */
 function sourceRow(source) {
   const available = source.available !== false;
   const button = element("button", "source-row");
@@ -123,7 +180,15 @@ function sourceRow(source) {
   head.append(icon, element("span", "source-name", source.id));
   const usage = source.used_count === 0 ? "não usada" : `usada ${source.used_count}×`;
   const detail = [KIND_LABELS[source.kind], timecode(source.duration_s, source.frame_rate), available ? usage : "Indisponível"];
-  button.append(head, element("span", "source-detail", detail.join(" · ")));
+  const thumb = element("canvas", "source-thumb");
+  thumb.width = 104;
+  thumb.height = 60;
+  thumb.dataset.source = source.id;
+  thumb.setAttribute("aria-hidden", "true");
+  drawThumb(thumb, source);
+  const text = element("span", "source-text");
+  text.append(head, element("span", "source-detail", detail.join(" · ")), usageRuler(source));
+  button.append(thumb, text);
   button.addEventListener("click", () => chooseSource(source.id));
   return button;
 }
@@ -152,6 +217,7 @@ function renderSources() {
     return item;
   }));
   dom.empty.hidden = sources.length > 0;
+  dom.count.textContent = String(sources.length);
   const placeholder = element("option", "", "Escolha uma fonte…");
   placeholder.value = "";
   dom.select.replaceChildren(placeholder, ...sources.map(sourceOption));
@@ -174,14 +240,27 @@ for (const input of dom.modeInputs) {
   });
 }
 dom.select.addEventListener("change", () => chooseSource(dom.select.value));
+dom.originBack.addEventListener("click", () => {
+  const back = origin?.montage ?? 0;
+  origin = null;
+  goToMontage(back);
+});
 
 function render() {
   renderModeGroup();
   renderSources();
   markCurrent();
+  renderOrigin();
 }
 
 on("plan", render);
 on("status", render);
 on("context", render);
+// A tira de uma fonte chegou: só a miniatura dela é redesenhada (a lista não é refeita, para não tirar o foco).
+on("overview", (sourceId) => {
+  const source = sourceById(sourceId);
+  for (const canvas of dom.list.querySelectorAll(".source-thumb")) {
+    if (source && canvas.dataset.source === sourceId) drawThumb(canvas, source);
+  }
+});
 render();

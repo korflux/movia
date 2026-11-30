@@ -42,7 +42,7 @@ Esse comando confirma quais ferramentas e modelos estão disponíveis. Depois, u
 
 O `init` é idempotente, não cria estado editorial e não substitui artefatos já publicados.
 
-**Formato das fontes.** O editor lê direto `.mp4` e `.mov` com vídeo H.264 ou HEVC (Main e Main 10, 8 ou 10 bits) e no máximo um stream de áudio AAC; trilhas de dados (`tmcd`, telemetria) e miniatura anexada são ignoradas, então os brutos de câmera e de celular entram sem conversão. Fontes HDR saem lavadas (sem tone mapping): avisar o usuário. Contêineres como `.mkv`, mais de um áudio, vídeo extra, legenda, VP9, AV1 e HEVC em 4:2:2, 4:4:4 ou 12 bits recebem `MEDIA_UNSUPPORTED`. Isso não impede a edição: leia [source-preparation.md](source-preparation.md), que traz o diagnóstico com `ffprobe` e a conversão testada para cópias H.264 limpas. As cópias ocupam disco e acrescentam uma geração de compressão, então só se criam com autorização do usuário.
+**Formato das fontes.** O editor lê direto `.mp4` e `.mov` com vídeo H.264 ou HEVC (Main e Main 10, 8 ou 10 bits) e no máximo um stream de áudio AAC; trilhas de dados (`tmcd`, telemetria) e miniatura anexada são ignoradas, então os brutos de câmera e de celular entram sem conversão. O HEVC em faixa cheia (`yuvj420p`) também entra. Fontes HDR recebem tone mapping para SDR BT.709 no próprio editor (`profile.hdr_tonemap`, ligado por padrão); desligado, saem lavadas com o aviso `HDR_NOT_TONEMAPPED`. A aparência muda: conferir na revisão. Contêineres como `.mkv`, mais de um áudio, vídeo extra, legenda, VP9, AV1 e HEVC em 4:2:2, 4:4:4 ou 12 bits recebem `MEDIA_UNSUPPORTED`. Isso não impede a edição: `editor source normalize` converte a fonte numa cópia aceita em `sources/derived/` (ver `SKILL.md`), e [source-preparation.md](source-preparation.md) traz o diagnóstico com `ffprobe` e as conversões manuais. As cópias ocupam disco e acrescentam uma geração de compressão, então o usuário é informado do custo quando elas são criadas.
 
 ### 1.3 Analisar fala, áudio e imagem
 
@@ -81,7 +81,7 @@ Localize a fala estrangeira, transcreva no idioma dela, execute `captions sugges
 
 O comando é somente leitura e não traduz. Padrões: 84 caracteres (20 a 200), 6 s (1 a 10), pausa de 0,6 s, pontuação e troca de segmento. Uma palavra indivisível pode exceder o limite; a janela seleciona pelo início e a cauda pode passar de `end_s`. Existe uma transcrição por fonte: preserve a análise anterior antes de publicar outra em idioma diferente.
 
-Depois de `plan validate`, confira `data.captions.occurrences` e `unplaced`: o áudio efetivo, incluindo cortes J/L e repetições, determina as ocorrências; faixas `loop` são ignoradas e fragmentos menores que 0,3 s são omitidos. Confira quadros da preview dentro e fora das ocorrências, tradução, sincronismo, base da caixa, contraste e safe area. O texto é queimado acima das camadas e escala com a preview; a quebra é aproximada. Mudanças alteram o hash e exigem nova aprovação. Não há tradução automática, SRT/VTT, estilo por item, animação ou caixa de fundo. Letreiros de contexto continuam em `layers`.
+Depois de `plan validate`, confira `data.captions.occurrences` e `unplaced`: o áudio efetivo, incluindo cortes J/L e repetições, determina as ocorrências; faixas `loop` são ignoradas e fragmentos menores que 0,3 s são omitidos. Confira quadros da preview dentro e fora das ocorrências, tradução, sincronismo, base da caixa, contraste e safe area. O texto é queimado acima das camadas e escala com a preview; a quebra é aproximada. Mudanças alteram o hash e exigem nova aprovação. A legenda aceita a caixa de fundo `captions.style.box`, com as regras da camada de texto (seção 1.4), e, com a aprovação vigente, `render captions` exporta as ocorrências em SRT/VTT com os tempos da montagem (`SKILL.md`, seção 8). Não há tradução automática, estilo por item nem animação. Letreiros de contexto continuam em `layers`.
 
 ### 1.4 Montar o plano
 
@@ -150,7 +150,7 @@ Como o padrão de qualidade vira campos do plano:
 - **Tamanho do texto na preview:** `size_px` vale na largura da full e a preview o escala pela razão das larguras (arredondado, mínimo 1), com a mesma quebra de linha. O texto da preview ocupa a mesma fração do quadro que na full, então o tamanho pode ser avaliado na preview. Os tamanhos desta referência valem para a full.
 - **Sombra e contorno do texto:** `layers[].shadow` e `layers[].outline`, opcionais e só na camada `text` (campos e exemplo em `SKILL.md`, seção 5). `shadow` leva `offset_x_px` e `offset_y_px` (inteiros de -100 a 100, positivo para a direita e para baixo) e `blur_px` (inteiro de 0 a 50), obrigatórios, mais `color` (padrão `#000000`) e `opacity` (0 a 1, padrão 0.5). `outline` leva `width_px` (inteiro de 1 a 30), obrigatório, e `color` (padrão `#000000`). Os valores em pixels valem na largura da full, como `size_px`, e a preview os escala na mesma proporção. Texto claro sobre céu ou janela estourada, e texto escuro sobre fundo escuro, perdem leitura sem eles: usar sombra suave ou contorno fino e conferir os momentos de fundo claro na preview.
 
-Duas limitações do editor que afetam o texto e que o agente deve avisar ao usuário: **sombra e contorno são recortados pela caixa da camada** (o texto parte do topo dela, então dar folga à caixa) e **não há caixa de fundo**. Na auditoria da seção 1.6, tratar legibilidade como risco explícito e decidir com o usuário o que fazer. Não inventar campos fora do schema.
+Duas limitações do editor que afetam o texto e que o agente deve avisar ao usuário: **sombra e contorno são recortados pela caixa da camada** (o texto parte do topo dela, então dar folga à caixa) e **a caixa de fundo é uma só por bloco**. A caixa de fundo `box` (cor, opacidade e folga, campos e faixas em `SKILL.md`, seção 5) fica atrás do bloco inteiro, com a largura da linha mais longa e não por linha, desloca o texto pela folga e também é recortada pela caixa da camada, então dimensionar a altura da camada para o bloco mais as duas folgas. Na auditoria da seção 1.6, tratar legibilidade como risco explícito e decidir com o usuário o que fazer. Não inventar campos fora do schema.
 
 #### Proporção de saída, vertical e reenquadramento
 
@@ -200,7 +200,7 @@ A interface é só leitura editorial: o agente altera `plan.json`, valida novame
 
 Os derivados automáticos ficam em `.tmp/.review-cache` e persistem depois de fechar a página e de `ui stop`, com teto de 30 GiB por trabalho e chave pelo conteúdo de cada janela: alterar o plano refaz só as janelas que mudaram, e reabrir outro dia reaproveita o que continua válido. Ao terminar, executar `ui stop --workdir "<workdir>" --json`, que mantém o cache. Não limpar o cache logo depois da `full.mp4`, porque o cliente pode reprovar a full e a revisão recomeça; só sugerir `ui clean` quando o usuário declarar o trabalho encerrado (full aceita pelo cliente ou publicada), com a interface parada. O ciclo de renovação, descarte, limpeza e falhas está na seção 6 de `SKILL.md`. Fontes, plano, aprovação, exports e proxies explícitos são preservados; a full usa os originais e os derivados não entram no hash. A detecção de mudanças na fonte por tamanho/mtime não substitui os hashes completos da aprovação. Não prometer tempo real em 4K, latência fixa ou sincronismo físico já aferido.
 
-`render preview` segue como exportação opcional, sem efeito na aprovação, para quando o usuário quiser um arquivo ou o agente precisar de quadros para a auditoria da seção 1.6. Nas demais seções desta referência, "conferir na preview" vale tanto para a montagem na interface quanto para a preview exportada:
+`render preview` segue como exportação opcional, sem efeito na aprovação, só para quando o usuário quiser um arquivo. Os quadros da auditoria da seção 1.6 saem da montagem por `extract frames --timeline`, sem exportar preview. Nas demais seções desta referência, "conferir na preview" vale para a montagem na interface e para esses quadros:
 
 ```text
 .venv\Scripts\python.exe -B -m editor render preview --workdir "<workdir>" --json
@@ -208,7 +208,7 @@ Os derivados automáticos ficam em `.tmp/.review-cache` e persistem depois de fe
 
 ### 1.6 Auditar a versão antes da aprovação
 
-A revisão da versão tem duas camadas que precisam ser registradas separadamente. Validação estrutural confirma o contrato do plano e, quando há preview exportada, o arquivo produzido. Inspeção visual e editorial confirma o que o espectador realmente verá e ouvirá. Uma camada sem a outra bloqueia o pedido de aprovação.
+A revisão da versão tem duas camadas que precisam ser registradas separadamente. Validação estrutural confirma o contrato do plano. Inspeção visual e editorial confirma o que o espectador realmente verá e ouvirá. Uma camada sem a outra bloqueia o pedido de aprovação.
 
 #### Evidência estrutural
 
@@ -216,20 +216,19 @@ Execute novamente:
 
 ```text
 .venv\Scripts\python.exe -B -m editor plan validate --workdir "<workdir>" --json
-.venv\Scripts\python.exe -B -m editor render preview --workdir "<workdir>" --json
 ```
 
-Guarde os resultados e confirme a timeline, fontes, cortes, camadas e os caminhos de `preview.mp4` e das análises. O sucesso desses comandos não prova continuidade visual, leitura do lettering ou naturalidade do encerramento.
+Guarde o resultado e confirme a timeline, fontes, cortes, camadas, o `plan_sha256` e os caminhos das análises. O sucesso desse comando não prova continuidade visual, leitura do lettering ou naturalidade do encerramento.
 
 #### Auditoria temporal e visual
 
-Para cada fronteira de fala, compare os tempos de `words[]` em `analysis\transcription\<source-id>.json` com o corte no plano. Registre se o corte preserva palavras, termina em pausa natural ou remove fala intencionalmente. Para cortes com movimento ou revelação, para o início e fim de cada movimento e para o encerramento, extraia frames da preview:
+Para cada fronteira de fala, compare os tempos de `words[]` em `analysis\transcription\<source-id>.json` com o corte no plano. Registre se o corte preserva palavras, termina em pausa natural ou remove fala intencionalmente. Para cortes com movimento ou revelação, para o início e fim de cada movimento e para o encerramento, extraia frames da montagem (tempos da timeline, quadro composto no tamanho da full, em `frames\timeline\`):
 
 ```text
-.venv\Scripts\python.exe -B -m editor extract frames --workdir "<workdir>" --source-id "preview" --input "<workdir>\preview.mp4" --timestamps "<corte-0.5>,<corte>,<corte+0.5>,<movimento-inicio>,<movimento-fim>,<fim-1>,<fim>" --json
+.venv\Scripts\python.exe -B -m editor extract frames --workdir "<workdir>" --timeline --timestamps "<corte-0.5>,<corte>,<corte+0.5>,<movimento-inicio>,<movimento-fim>,<fim-1>,<fim>" --json
 ```
 
-Com `reframe`, extrair também um frame da preview em cada keyframe (tempo da timeline = início do segmento na timeline + `t_s`) e conferir sujeito e zonas seguras. Assista à montagem inteira (na interface ou na preview) e confirme continuidade de ação, olhar, enquadramento e áudio. Confira que movimentos não cortam o assunto nem iniciam ou terminam de forma abrupta, e que o último plano não congela, fica preto ou termina o áudio antes da imagem. Para cada lettering, confirme fonte real, caixa, safe area, quebra de linha, contraste, tamanho e legibilidade. `plan validate` não substitui essa inspeção.
+Com `reframe`, extrair também um frame da montagem em cada keyframe (tempo da timeline = início do segmento na timeline + `t_s`) e conferir sujeito e zonas seguras. Assista à montagem inteira na interface e confirme continuidade de ação, olhar, enquadramento e áudio. Confira que movimentos não cortam o assunto nem iniciam ou terminam de forma abrupta, e que o último plano não congela, fica preto ou termina o áudio antes da imagem. Para cada lettering, confirme fonte real, caixa, safe area, quebra de linha, contraste, tamanho e legibilidade. `plan validate` não substitui essa inspeção.
 
 #### Registro das decisões humanas
 
@@ -251,7 +250,7 @@ A full só deve ser gerada depois de uma aprovação explícita do usuário. O c
 .venv\Scripts\python.exe -B -m editor render full --workdir "<workdir>" --json
 ```
 
-A aprovação (`approval.json` v2) registra o plano e as fontes que foram revisados, nunca a preview. Se qualquer um deles mudar depois da aprovação, `render full` responde `APPROVAL_STALE`: o usuário revisa a versão atual e aprova de novo.
+A aprovação (`approval.json` v2, ou v3 quando o plano tem texto, LUT, look ou fonte em faixa cheia) registra o plano e as fontes que foram revisados e, no v3, também os arquivos de fonte tipográfica e os `.cube`, nunca a preview. Se qualquer um deles mudar depois da aprovação, `render full` responde `APPROVAL_STALE`: o usuário revisa a versão atual e aprova de novo.
 
 A qualidade do vídeo da full é escolhida na hora de gerá-la, com `--quality standard|high|max` (padrão `standard`; detalhes e custos na seção 4 e em `SKILL.md`). Ela não faz parte do que se aprova: a mesma aprovação vale para uma full re-renderizada com outra qualidade, e a preview usa sempre `standard`.
 
@@ -362,6 +361,7 @@ O produto da varredura é uma tabela com tempo, texto e **fonte do dado**, que o
 - Resolução e taxa de quadros da fonte (seção 1.4, `max_full_width`). `fit: preserve` quando a fonte tem a proporção do perfil. Em vertical o recorte é o próprio formato, conduzido por `reframe` (seção 1.4).
 - Sem escala, recorte, zoom, mudança de velocidade ou correção de cor sem motivo perceptível. Quando o estilo pedir uma técnica (cobertura de imagem, zoom em ênfase, corte em J ou L, música), o editor suporta (ver `SKILL.md`, seção do plano) e a regra é uma só: ela precisa explicar ou reforçar a fala, não competir com ela, e é conferida na preview.
 - Câmera na mão, tremida e variações de exposição ficam como gravadas, salvo pedido contrário.
+- Cor: LUT de conversão (`input_lut`) só quando o usuário disser que a fonte foi gravada em log e indicar a LUT; look (`look`) só quando o estilo pedir, dosado pela `intensity` conforme o feedback. Conferir a cor no modo `Full` da revisão (ver `SKILL.md`, seção do plano).
 - Pessoas que aparecem na cena (acompanhantes, equipe) ficam nas reações e falas; o plano não as esconde.
 
 ### 2.8 Fecho
@@ -393,7 +393,7 @@ O estilo é decisão de cada vídeo. O agente confirma com o usuário só o que 
 | Enquadramento, zoom e movimento | Nenhum (`crop` central se o formato exigir recorte) | `video.reframe` (foco ou keyframes, `ease` ou `linear`, zoom de 1,0 a 4,0, só com `crop`) ou `video.motion` (interpolação linear, zoom de 0,5 a 4,0); o mesmo segmento não aceita os dois |
 | Cortes em J e L | Nenhum, áudio sempre junto da imagem | `cuts[]`, até 30 s |
 | Música e efeitos | Nenhum | Fonte `kind: audio` com `mode: mix` |
-| Texto na tela | Só informativo (seção 2.5); fonte e posição escolhidas com o usuário | Camada `text`, com `shadow` e `outline` opcionais (seção 1.4), sem caixa de fundo |
+| Texto na tela | Só informativo (seção 2.5); fonte e posição escolhidas com o usuário | Camada `text`, com `shadow`, `outline` e caixa de fundo `box` opcionais (seção 1.4) |
 | Abertura | Cena copiada do próprio vídeo (seção 2.4) | Segmentos |
 | Fecho | Término natural; convite e tela final só se pedir | Camadas de imagem e de vídeo |
 | Idioma dos textos | O do público | |
@@ -429,7 +429,7 @@ A preview (até 720 px, na mesma proporção da full) é a referência de enquad
 | Sugerir trechos a manter e candidatos a corte (pausa, vício, repetição) | `editor cuts suggest ... --json` |
 | Saber o que foi falado e quando | `editor analyze transcribe ... --json` |
 | Encontrar níveis e possíveis silêncios | `editor analyze audio ... --json` |
-| Conferir a imagem em momentos específicos | `editor extract frames ... --json` |
+| Conferir a imagem em momentos específicos (de uma fonte, ou da montagem com `--timeline`) | `editor extract frames ... --json` |
 | Conferir se o plano é válido | `editor plan validate ... --json` |
 | Preparar proxies leves para a preview | `editor proxy build ... --json` |
 | Abrir a interface de revisão no navegador | `editor ui start ... --json` |

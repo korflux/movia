@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from editor import dependencies
 from editor.analysis.audio import _parse_ebur128_report
 from editor.plan.validation import load_validated_plan
 from editor.render import live, loudness
@@ -31,7 +32,8 @@ from editor.render.ffmpeg_graph import (
 from editor.render.full import render_full
 from editor.render.preview import render_preview
 from editor.ui import review as ui_review
-from tests.support import remove_tree, require_fixtures, require_tools
+from tests.support import remove_tree, require_fixtures, require_tools, with_average_width_wrap, without_position_retiming
+from tests.test_approval import remove_layers, write_legacy_approval
 from tests.test_full_render import (
     PROJECT_ROOT,
     WORKFLOW_DIR,
@@ -138,16 +140,20 @@ class SolveGainTests(unittest.TestCase):
         self.assertAlmostEqual(result.integrated_lufs, -14.0, delta=loudness.TOLERANCE_LU)
 
     def test_a4_a_response_that_never_converges_stops_after_three_corrections(self) -> None:
-        """O limite é duro: 1 medição mais 3 correções, mesmo que nenhuma chegue ao alvo."""
+        """O limite é duro: 1 medição mais 3 correções, mesmo que nenhuma chegue ao alvo.
+
+        A medição é determinística por ganho (a malha não remede um ganho conhecido), então as correções são ganhos novos
+        a cada passo e a sonoridade oscila 4 LU abaixo e acima do alvo: nunca fica a até 0,3 LU dele.
+        """
 
         calls: list[float] = []
 
         def measure(gain: float) -> tuple[float, float]:
             calls.append(gain)
-            # Oscila 4 LU abaixo e acima do alvo: nunca fica a até 0,3 LU dele.
             return (-18.0 if len(calls) % 2 else -10.0), -10.0
 
-        result = loudness.solve_gain(measure, target_lufs=-14.0, peak_ceiling_dbfs=None)
+        with patch.object(loudness, "_next_gain", side_effect=[1.0, 2.0, 3.0, 4.0]):
+            result = loudness.solve_gain(measure, target_lufs=-14.0, peak_ceiling_dbfs=None)
 
         self.assertEqual(len(calls), 1 + loudness.MAX_CORRECTIONS)
         self.assertEqual(result.measurements, 1 + loudness.MAX_CORRECTIONS)
@@ -218,24 +224,75 @@ class SolveGainTests(unittest.TestCase):
         self.assertLessEqual(result.measurements, 1 + loudness.MAX_CORRECTIONS)
 
     def test_measure_gain_checks_the_aac_peak_against_the_limiter_ceiling(self) -> None:
-        """`measure_gain` passa o teto do limiter (e `-1` sem limiter) como teto de pico da malha."""
+        """`measure_gain` passa o teto do limiter (e `-1` sem limiter) à malha do AAC; a estimativa no PCM só usa o teto sem limiter.
 
-        seen: list[float | None] = []
+        Com limiter a estimativa não tem teto (`None`): o `alimiter` segura o pico do PCM em `teto - LIMITER_MARGIN_DB`, e
+        quem confere o pico do AAC é a malha do AAC.
+        """
+
+        seen: list[tuple[float | None, bool]] = []
         real = loudness.solve_gain
 
-        def spy(measure, *, target_lufs, peak_ceiling_dbfs, peak_follows_gain):
+        def spy(measure, *, target_lufs, peak_ceiling_dbfs, peak_follows_gain, initial_gain_db=0.0):
             seen.append((peak_ceiling_dbfs, peak_follows_gain))
             return real(lambda gain: (-14.0, -20.0), target_lufs=target_lufs, peak_ceiling_dbfs=peak_ceiling_dbfs,
-                        peak_follows_gain=peak_follows_gain)
+                        peak_follows_gain=peak_follows_gain, initial_gain_db=initial_gain_db)
 
-        for limiter, ceiling, expected in ((True, -2.5, (-2.5, False)),
-                                           (False, -2.5, (loudness.NO_LIMITER_PEAK_CEILING_DBFS, True))):
+        for limiter, ceiling, expected in ((True, -2.5, [(None, False), (-2.5, False)]),
+                                           (False, -2.5, [(loudness.NO_LIMITER_PEAK_CEILING_DBFS, True)] * 2)):
             plan = audio_plan(2.0, normalize=True, target_lufs=-14.0, ceiling_dbfs=ceiling, limiter=limiter)
             validation = {"audio_processing": plan["audio_processing"]}
+            seen.clear()
             with patch.object(loudness, "solve_gain", spy), \
+                    patch.object(loudness, "render_mix", return_value=Path("nao-existe.wav")), \
+                    patch.object(loudness, "measure_mix", return_value=(-14.0, -20.0)), \
                     patch.object(loudness, "measure_encoded_audio", return_value=(-14.0, -20.0)):
                 loudness.measure_gain({}, validation, None)
-            self.assertEqual(seen[-1], expected)
+            self.assertEqual(seen, expected)
+
+    def test_measure_gain_starts_the_aac_loop_at_the_pcm_estimate_and_records_the_mix_once(self) -> None:
+        """A estimativa no PCM decide o primeiro ganho do AAC; o mix é gravado uma vez e o resultado vem só do AAC.
+
+        Com limiter a estimativa começa por uma passada do mix sem limiter em 0 dB, que dá o ganho de partida da malha com
+        limiter, e nenhuma passada da estimativa mede o pico real.
+        """
+
+        plan = audio_plan(2.0, normalize=True, target_lufs=-14.0, ceiling_dbfs=-1.0, limiter=True)
+        validation = {"audio_processing": plan["audio_processing"]}
+        estimated: list[float] = []
+        passes: list[tuple[bool, bool]] = []
+        encoded: list[float] = []
+
+        def pcm(validation, mix, gain_db, runner=None, *, true_peak=True):
+            estimated.append(gain_db)
+            passes.append((bool(validation["audio_processing"]["limiter"]["enabled"]), true_peak))
+            return -30.0 + gain_db, -20.0 + gain_db
+
+        def aac(validation, layout, mix, gain_db, runner=None):
+            encoded.append(gain_db)
+            return -30.5 + gain_db, -19.0 + gain_db
+
+        with patch.object(loudness, "render_mix", return_value=Path("nao-existe.wav")) as recording, \
+                patch.object(loudness, "measure_mix", pcm), patch.object(loudness, "measure_encoded_audio", aac):
+            gain = loudness.measure_gain({}, validation, None)
+
+        recording.assert_called_once()
+        self.assertEqual(estimated, [0.0, 16.0])
+        self.assertEqual(passes, [(False, False), (True, False)])
+        self.assertEqual(encoded, [16.0, 16.5])
+        self.assertEqual((gain.gain_db, gain.integrated_lufs, gain.measurements), (16.5, -14.0, 2))
+
+    def test_measure_gain_without_audible_audio_is_none_without_measuring(self) -> None:
+        """Sem áudio audível (`render_mix` devolve `None`) não há estimativa nem passada de AAC, e o ganho é `None`."""
+
+        plan = audio_plan(2.0, normalize=True, target_lufs=-14.0, ceiling_dbfs=-1.0, limiter=True)
+        validation = {"audio_processing": plan["audio_processing"]}
+        with patch.object(loudness, "render_mix", return_value=None), \
+                patch.object(loudness, "measure_mix") as estimating, \
+                patch.object(loudness, "measure_encoded_audio") as encoding:
+            self.assertIsNone(loudness.measure_gain({}, validation, None))
+        estimating.assert_not_called()
+        encoding.assert_not_called()
 
     def test_if_no_measurement_respects_the_peak_the_lowest_peak_is_returned(self) -> None:
         """Pico que passa do teto em todas as medições: sai a de menor pico e o resultado é marcado fora da tolerância."""
@@ -245,6 +302,45 @@ class SolveGainTests(unittest.TestCase):
         )
 
         self.assertFalse(result.within_tolerance)
+
+    def test_a_gain_already_measured_is_never_measured_again(self) -> None:
+        """A medição é determinística: a malha que voltaria a um ganho já medido para ali, com a mesma melhor medição.
+
+        Sem limiter, o pico do AAC sobe aos saltos com o ganho (o caso da fonte com impulsos): a malha ia de -5,15 a -4,3 e
+        -3,45 dB e voltava a -4,3, medindo de novo um ganho conhecido.
+        """
+
+        table = {-5.15: (-24.4, -2.0), -4.3: (-23.6, -2.0), -3.45: (-22.7, -0.3)}
+        measured: list[float] = []
+
+        def measure(gain: float) -> tuple[float, float]:
+            measured.append(gain)
+            return table[gain]
+
+        with patch.object(loudness, "_next_gain", side_effect=[-4.3, -3.45, -4.3]):
+            result = loudness.solve_gain(measure, target_lufs=-16.0, peak_ceiling_dbfs=-1.0, initial_gain_db=-5.15)
+
+        self.assertEqual(measured, [-5.15, -4.3, -3.45])
+        self.assertEqual((result.gain_db, result.measurements), (-4.3, 3))
+
+    def test_the_estimate_without_true_peak_has_no_peak_filter_and_reads_only_the_loudness(self) -> None:
+        """`measure_mix(true_peak=False)` mede com `ebur128` sem `peak=true` e devolve `PEAK_NOT_MEASURED` no pico."""
+
+        plan = audio_plan(2.0, normalize=True, target_lufs=-14.0, ceiling_dbfs=-1.0, limiter=True)
+        validation = {"audio_processing": plan["audio_processing"], "timeline": {"duration_seconds": 2.0}}
+        report = "Summary:\n\n  Integrated loudness:\n    I:         -21.3 LUFS\n    Threshold: -31.4 LUFS\n"
+        seen: list[list[str]] = []
+
+        def runner(arguments, duration):
+            seen.append(arguments)
+            return report
+
+        result = loudness.measure_mix(validation, Path("mix.wav"), 3.0, runner, true_peak=False)
+
+        self.assertEqual(result, (-21.3, loudness.PEAK_NOT_MEASURED))
+        graph = seen[0][seen[0].index("-filter_complex") + 1]
+        self.assertIn("ebur128=framelog=quiet", graph)
+        self.assertNotIn("peak=true", graph)
 
     def test_silence_is_not_chased(self) -> None:
         """Áudio mudo (sonoridade abaixo da porta absoluta) fica em 0 dB, com uma medição e fora da tolerância."""
@@ -278,6 +374,83 @@ class SolveGainTests(unittest.TestCase):
         self.assertTrue(inside["within_tolerance"])
         self.assertEqual(outside["warning"], "integrated_lufs_outside_tolerance")
         self.assertFalse(outside["within_tolerance"])
+
+
+class PartialGainTests(unittest.TestCase):
+    """Erro B (phase 19): as passadas de uma medição interrompida ficam num `.gain` parcial e a malha retoma sem refazê-las."""
+
+    SAMPLES = [loudness.Measurement(0.0, -30.0, -20.0), loudness.Measurement(16.0, -14.0, -4.0)]
+
+    def test_the_partial_record_round_trips_and_is_never_a_final_gain(self) -> None:
+        """`decode_partial` devolve as passadas gravadas, e o `decode_gain` recusa o parcial (o áudio segue mudo)."""
+
+        payload = loudness.encode_partial(self.SAMPLES)
+
+        self.assertLessEqual(len(payload), loudness.GAIN_FILE_MAX_BYTES)
+        self.assertEqual(loudness.decode_partial(payload), {0.0: (-30.0, -20.0), 16.0: (-14.0, -4.0)})
+        self.assertIsNone(loudness.decode_gain(payload))
+
+    def test_a_final_gain_is_not_a_partial_and_an_invalid_partial_is_refused(self) -> None:
+        """Ganho final, conteúdo adulterado, fora de faixa, vazio ou além de 4 passadas não viram atalho de medição."""
+
+        final = loudness.encode_gain(loudness.LoudnessGain(5.8, -16.0, -2.0, -16.0, True, 2))
+        self.assertIsNone(loudness.decode_partial(final))
+        record = json.loads(loudness.encode_partial(self.SAMPLES))
+        too_many = {**record, "samples": [record["samples"][0]] * (loudness.MAX_CORRECTIONS + 2)}
+        cases = {
+            "gain fora da faixa": {**record, "samples": [{**record["samples"][0], "gain_db": 99}]},
+            "texto": {**record, "samples": [{**record["samples"][0], "integrated_lufs": "-30"}]},
+            "campo extra": {**record, "samples": [{**record["samples"][0], "extra": 1}]},
+            "sem passadas": {**record, "samples": []},
+            "passadas demais": too_many,
+            "partial falso": {**record, "partial": False},
+            "outra versão": {**record, "version": 2},
+        }
+        for name, content in cases.items():
+            with self.subTest(caso=name):
+                self.assertIsNone(loudness.decode_partial(json.dumps(content).encode()))
+        self.assertIsNone(loudness.decode_partial(b"{" + b" " * loudness.GAIN_FILE_MAX_BYTES))
+        self.assertIsNone(loudness.decode_partial(b"nao e json"))
+
+    def test_measure_gain_resumes_from_the_saved_passes_with_the_same_total_and_result(self) -> None:
+        """Com a primeira passada do AAC guardada, a malha mede só a segunda e devolve o mesmo ganho e o mesmo total.
+
+        A primeira passada guardada é o ponto de partida: a retomada não refaz a estimativa no PCM, e sem passada faltando
+        nem grava o mix.
+        """
+
+        plan = audio_plan(2.0, normalize=True, target_lufs=-14.0, ceiling_dbfs=-1.0, limiter=True)
+        validation = {"audio_processing": plan["audio_processing"]}
+
+        def run(resume):
+            """Estimativa linear de 1 LU por dB e AAC 0,5 LU abaixo dela; devolve `(ganho, AAC medidos, guardadas, mixes)`."""
+            measured: list[float] = []
+            saved: list[list[loudness.Measurement]] = []
+
+            def pcm(validation, mix, gain_db, runner=None, *, true_peak=True):
+                return -30.0 + gain_db, -20.0 + gain_db
+
+            def aac(validation, layout, mix, gain_db, runner=None):
+                measured.append(gain_db)
+                return -30.5 + gain_db, -19.0 + gain_db
+
+            with patch.object(loudness, "render_mix", return_value=Path("nao-existe.wav")) as recording,                     patch.object(loudness, "measure_mix", pcm), patch.object(loudness, "measure_encoded_audio", aac):
+                gain = loudness.measure_gain({}, validation, None, resume=resume, on_measure=saved.append)
+            return gain, measured, saved, recording.call_count
+
+        whole, whole_measured, whole_saved, _ = run(None)
+        self.assertEqual(whole_measured, [16.0, 16.5])
+        self.assertEqual(len(whole_saved), 2)
+
+        resumed, resumed_measured, resumed_saved, _ = run({16.0: (-14.5, -3.0)})
+        self.assertEqual(resumed_measured, [16.5], "a passada guardada foi medida de novo")
+        self.assertEqual(resumed, whole)
+        self.assertEqual(resumed.measurements, whole.measurements)
+        self.assertEqual([[item.gain_db for item in group] for group in resumed_saved], [[16.0, 16.5]])
+
+        complete, complete_measured, complete_saved, mixes = run({16.0: (-14.5, -3.0), 16.5: (-14.0, -2.5)})
+        self.assertEqual((complete_measured, complete_saved, mixes), ([], [], 0))
+        self.assertEqual(complete.gain_db, whole.gain_db)
 
 
 class GainFilterTests(unittest.TestCase):
@@ -318,13 +491,15 @@ class GainFilterTests(unittest.TestCase):
             full = build_ffmpeg_graph(document, validation, canvas_width=320, canvas_height=180, audio_gain_db=gain)
             preview = build_ffmpeg_graph(document, validation, canvas_width=176, canvas_height=99, audio_gain_db=gain)
             review = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain)
-            self.assertEqual(sha256(full.filter_complex), GOLDEN_2_6_0_FULL_NO_PROCESSING)
-            self.assertEqual(sha256(preview.filter_complex), GOLDEN_2_6_0_PREVIEW_NO_PROCESSING)
-            self.assertEqual(sha256(review.filter_complex), GOLDEN_2_6_0_REVIEW_AUDIO_NO_PROCESSING)
+            # Comparados sem o timestamp refeito no posicionamento da 2.16.1 (`without_position_retiming`) e com a quebra
+            # de "Paraty" de antes da 2.17.0 (`with_average_width_wrap`), as únicas mudanças de texto desde a 2.6.0.
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(full.filter_complex))), GOLDEN_2_6_0_FULL_NO_PROCESSING)
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(preview.filter_complex))), GOLDEN_2_6_0_PREVIEW_NO_PROCESSING)
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(review.filter_complex))), GOLDEN_2_6_0_REVIEW_AUDIO_NO_PROCESSING)
             # O `volume` por faixa (gain_db do plano) fica; depois do mix global nenhum filtro de processamento entra.
             self.assertTrue(full.filter_complex.endswith("[aglobal]"))
             for token in ("loudnorm", "alimiter", "asetpts=round"):
-                self.assertNotIn(token, full.filter_complex)
+                self.assertNotIn(token, without_position_retiming(full.filter_complex))
 
     def test_a12_the_limiter_without_normalization_is_the_2_6_0_chain(self) -> None:
         """A12 (preservação): só com limiter, a cadeia é a da RENDER-07, byte a byte, e o ganho dado é ignorado."""
@@ -334,8 +509,8 @@ class GainFilterTests(unittest.TestCase):
         for gain in (None, 7.5):
             full = build_ffmpeg_graph(document, validation, canvas_width=320, canvas_height=180, audio_gain_db=gain)
             review = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain)
-            self.assertEqual(sha256(full.filter_complex), GOLDEN_2_6_0_FULL_LIMITER_ONLY)
-            self.assertEqual(sha256(review.filter_complex), GOLDEN_2_6_0_REVIEW_AUDIO_LIMITER_ONLY)
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(full.filter_complex))), GOLDEN_2_6_0_FULL_LIMITER_ONLY)
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(review.filter_complex))), GOLDEN_2_6_0_REVIEW_AUDIO_LIMITER_ONLY)
 
     def test_a12_the_gain_enters_before_the_limiter_which_keeps_margin_oversampling_and_timestamps(self) -> None:
         """A12: `volume` único antes do limiter; o limiter segue em `teto - 4 dB`, sobreamostrado e com `asetpts`."""
@@ -422,6 +597,65 @@ class DynamicSourceCase(unittest.TestCase):
         (workdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
 
 
+class RecordedMixTests(DynamicSourceCase):
+    """O mix gravado uma vez (`render_mix`) mais o ganho e o limiter (`audio_processing_graph`) dão o mesmo PCM do grafo inteiro.
+
+    É a prova de que medir sobre o WAV gravado mede a full: com o mesmo PCM, o AAC (determinístico) também é o mesmo.
+    """
+
+    def prepare(self, workdir: Path, *, limiter: bool, tracks: bool) -> None:
+        """Plano de um segmento sobre a fonte com dinâmica; com `tracks`, também uma trilha `music` com pontos de ganho."""
+
+        (workdir / "sources").mkdir()
+        shutil.copy2(self.source, workdir / "sources" / "main.mp4")
+        plan = audio_plan(float(DYNAMIC_AUDIO_SECONDS), normalize=True, target_lufs=-14.0, ceiling_dbfs=-1.0,
+                          limiter=limiter)
+        if tracks:
+            plan["audio_tracks"] = [{
+                "source_id": "main", "role": "music", "start_s": 1, "end_s": 9, "gain_db": -6,
+                "gain_points": [{"t_s": 1, "gain_db": -3}, {"t_s": 5, "gain_db": 2}],
+            }]
+        (workdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+
+    def processed_pcm(self, arguments: list[str]) -> str:
+        """SHA-256 do PCM float que o comando dado entrega em `stdout`."""
+
+        result = subprocess.run(["ffmpeg", *arguments, "-c:a", "pcm_f32le", "-f", "f32le", "-"], capture_output=True,
+                                check=True)
+        self.assertGreater(len(result.stdout), 0)
+        return hashlib.sha256(result.stdout).hexdigest()
+
+    def test_the_recorded_mix_with_gain_and_limiter_is_the_pcm_of_the_whole_graph(self) -> None:
+        """Com e sem limiter, com e sem trilha de `aeval`: o PCM pelo WAV gravado é byte a byte o do grafo da full."""
+
+        for limiter, tracks, gain in ((True, False, 9.5), (False, False, -2.25), (True, True, 12.0)):
+            with self.subTest(limiter=limiter, tracks=tracks), workspace_tempdir() as workdir:
+                self.prepare(workdir, limiter=limiter, tracks=tracks)
+                document, validation = load_validated_plan(workdir)
+                layout = preview_module.PreviewLayout(root=workdir, temporary=workdir / ".tmp",
+                                                      destination=workdir / "preview.mp4")
+                layout.temporary.mkdir(exist_ok=True)
+                whole = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain)
+                script = workdir / ".tmp" / "whole.txt"
+                script.write_text(whole.filter_complex, encoding="utf-8")
+                option = dependencies.ffmpeg_filter_option()
+                command = preview_module._build_ffmpeg_arguments(
+                    whole, validation["sources"], workdir / ".tmp" / "unused.mp4", filter_script=script,
+                    duration_seconds=float(validation["timeline"]["duration_seconds"]), frame_rate=None,
+                )
+                direct = self.processed_pcm([*command[: command.index(option)], option, str(script),
+                                             "-map", f"[{whole.audio_label}]"])
+                mix = loudness.render_mix(document, validation, layout)
+                try:
+                    recorded = self.processed_pcm(
+                        loudness._processing_arguments(mix, validation, gain, measured=False)[4:]
+                    )
+                finally:
+                    mix.unlink()
+
+                self.assertEqual(recorded, direct)
+
+
 class FullLoudnessTests(DynamicSourceCase):
     """A full real: a sonoridade integrada medida de fora fica no alvo, o pico respeita o teto e o envelope informa."""
 
@@ -471,15 +705,22 @@ class FullLoudnessTests(DynamicSourceCase):
 
         for target in (-14.0, -16.0):
             calls, counting = counting_measurements()
+            mixes: list[int] = []
+            original_mix = loudness.render_mix
+
+            def counting_mix(*arguments, **options):
+                mixes.append(1)
+                return original_mix(*arguments, **options)
+
             with self.subTest(target_lufs=target), workspace_tempdir() as workdir:
                 self.prepare(workdir, target=target, limiter=True)
                 approve_workflow(workdir)
-                with counting:
+                with counting, patch.object(loudness, "render_mix", counting_mix):
                     render_full(workdir)
 
                 self.assertGreaterEqual(len(calls), 1)
                 self.assertLessEqual(len(calls), 1 + loudness.MAX_CORRECTIONS)
-                self.assertEqual(calls[0], 0.0)
+                self.assertEqual(len(mixes), 1, "o mix deveria ser gravado uma vez por medição")
 
     def test_a10_without_normalization_the_full_never_measures_and_the_envelope_has_no_loudness(self) -> None:
         """A10: sem `normalize_loudness` nenhuma medição roda e `data.audio` é o de antes, só com `present` e `codec`."""
@@ -574,9 +815,9 @@ def counting_measurements():
     calls: list[float] = []
     original = loudness.measure_encoded_audio
 
-    def counting(document, validation, layout, gain_db, runner=None):
+    def counting(validation, layout, mix, gain_db, runner=None):
         calls.append(gain_db)
-        return original(document, validation, layout, gain_db, runner)
+        return original(validation, layout, mix, gain_db, runner)
 
     return calls, patch.object(loudness, "measure_encoded_audio", counting)
 
@@ -728,12 +969,15 @@ class GainCacheTests(DynamicSourceCase):
             self.assertEqual(len(gain_files(workdir)), 1)
 
     def test_a11_an_approval_recorded_before_the_phase_still_authorizes_the_full_with_the_same_hash(self) -> None:
-        """A11: com o `approval.json` v2 de antes da phase, `render full` aceita sem `APPROVAL_STALE`; o hash e o arquivo não mudam."""
+        """A11: com o `approval.json` v2 de antes da phase, `render full` aceita sem `APPROVAL_STALE`; o hash e o arquivo não mudam.
+
+        O plano não tem texto: com texto o registro v2 deixa de bastar e pede reaprovação (phase 21, `tests/test_approval.py`).
+        """
 
         with workspace_tempdir() as workdir:
             copy_workflow(workdir)
-            shutil.copy2(WORKFLOW_DIR / "approval.json", workdir / "approval.json")
-            recorded = json.loads((workdir / "approval.json").read_text(encoding="utf-8"))
+            remove_layers(workdir)
+            recorded = write_legacy_approval(workdir)
             before = (workdir / "approval.json").read_bytes()
 
             payload = render_full(workdir)

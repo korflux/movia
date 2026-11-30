@@ -124,7 +124,8 @@ class PlanListTests(PlanUiTestCase):
             self.assertIn(field, data)
         self.assertEqual(data["state"], "ready")
         self.assertIsNone(data["plan_name"])
-        self.assertEqual(data["plans"], [{"name": None, "state": "ready", "error": None}])
+        # 2.22.0 (S5): cada plano diz também a proporção e a situação da aprovação.
+        self.assertEqual(data["plans"], [{"name": None, "state": "ready", "error": None, "aspect_ratio": "16:9", "approval": "none"}])
         self.assertIsNone(data["plans_error"])
         self.assertEqual(data["approval"], {"state": "none", "approved_at": None})
         self.assertFalse((self.workdir / "plans").exists())
@@ -144,6 +145,22 @@ class PlanListTests(PlanUiTestCase):
         # O estado de cada linha é seguro: nada de caminho, do nome do trabalho nem de pasta de plano.
         for secret in (str(self.workdir), "plans\\", "plans/"):
             self.assertNotIn(secret, raw)
+
+    def test_each_listed_plan_carries_its_aspect_ratio_and_approval_situation(self) -> None:
+        """S5 (2.22.0): o seletor mostra a proporção e a situação de cada plano; a aprovação da raiz não vaza para os outros."""
+        self.add_plan("a", short_plan())
+        self.add_plan("b", "{ isto não é JSON")
+        with serving(self.workdir) as harness:
+            client = harness.client()
+            plan = self.settled(client)["plan"]
+            approved = client.request("POST", "/api/approve", body=json.dumps(
+                {"plan_sha256": plan["plan_sha256"], "sources_fingerprint": plan["sources_fingerprint"]}).encode(),
+                headers={"Origin": f"http://127.0.0.1:{harness.port}"})
+            self.assertEqual(approved.status, 200, approved.body)
+            listed = self.by_name(self.state(client).json["data"])
+        self.assertEqual((listed[None]["aspect_ratio"], listed[None]["approval"]), ("16:9", "current"))
+        self.assertEqual((listed["a"]["aspect_ratio"], listed["a"]["approval"]), ("16:9", "none"))
+        self.assertEqual((listed["b"]["aspect_ratio"], listed["b"]["approval"]), (None, "none"))
 
     def test_asking_for_a_plan_returns_that_plan_and_never_the_root(self) -> None:
         self.add_plan("a", short_plan())
@@ -236,7 +253,8 @@ class PlanListTests(PlanUiTestCase):
             data = self.state(client).json["data"]
             refused = self.state(client, "?plan=a")
         self.assertEqual((data["state"], data["plan"]["duration_s"]), ("ready", 7.0))
-        self.assertEqual(data["plans"], [{"name": None, "state": "ready", "error": None}])
+        # 2.22.0 (S5): cada plano diz também a proporção e a situação da aprovação.
+        self.assertEqual(data["plans"], [{"name": None, "state": "ready", "error": None, "aspect_ratio": "16:9", "approval": "none"}])
         self.assertEqual(data["plans_error"]["code"], "WORKDIR_INVALID")
         self.assertEqual((refused.status, refused.code), (409, "WORKDIR_INVALID"))
         for secret in (str(self.workdir), "elsewhere"):

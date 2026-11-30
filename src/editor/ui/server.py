@@ -14,18 +14,28 @@ Ordem das checagens de todo pedido (nada é aberto antes de a anterior passar):
 
 Rotas (a forma é escolha do plano; a interface não é contrato externo):
 - `GET /` e `GET /static/<nome>`: estáticos empacotados (só o que existe em `ui/static/`);
-- `GET /api/state[?plan=]`: estado do plano (visão, erro seguro, impressão das fontes) e a situação da aprovação, mais
+- `GET /api/state[?plan=]`: estado do plano (visão, erro seguro, impressão das fontes) e a situação da aprovação (a visão
+  traz, só quando o plano os declara, `audio_tracks` e o `crossfade_in_s`/`crossfade_out_s` dos segmentos vizinhos de um
+  corte com `crossfade`, phase 18; sem eles as chaves são as da 2.9.0), mais
   `plans`, a raiz e cada plano de `plans/` com o estado dele (inclusive `invalid`), e `plans_error` quando `plans/` é
   inseguro; sem `plan` é a raiz, como na 2.3.0;
 - `GET /api/stream?t=&res=[&plan=]`: MP4 fragmentado H.264/AAC da montagem a partir de `t` (núcleo da T1);
 - `GET /api/frame?t=&res=`: JPEG do quadro composto de `t` (scrub);
-- `GET /api/selection?start=&end=`: segmentos, camadas e legendas do trecho e o texto "Copiar para IA";
+- `GET /api/selection?start=&end=`: segmentos, camadas e legendas do trecho (e, só com `audio_tracks` no plano, as trilhas em
+  `tracks` e a seção "Trilhas:") e o texto "Copiar para IA";
 - `GET /api/source/stream?source_id=&t=&res=`: MP4 fragmentado da fonte inteira a partir de `t` (modo Fonte, T5);
 - `GET /api/source/frame?source_id=&t=&res=`: JPEG do quadro da fonte em `t` (scrub do modo Fonte);
+- `GET /api/source/strip?source_id=` e `GET /api/source/peaks?source_id=`: a tira de quadros (JPEG em mosaico) e os picos do
+  áudio da fonte inteira (P2, S2, `overview.py`), um FFmpeg por vez no servidor, guardados pela identidade do arquivo;
 - `GET /api/source/selection?source_id=&start=&end=`: situação (usado, descartado, parcial), partes usadas e a
   posição de cada uma na montagem, mais o texto "Copiar para IA" da fonte;
+- `POST /api/requests/text`: texto "Copiar pedidos para IA" da lista de pedidos da página (P6, `requests.py`), só leitura,
+  com corpo de até `REQUESTS_BODY_MAX_BYTES` e `PLAN_CHANGED` quando a versão exibida não é mais a vigente;
+- `POST /api/captions/text`: troca o texto de uma legenda no `plan.json` do plano da página (P7, `caption_edit.py`), a
+  única escrita da interface no plano: só com o SHA-256 exibido igual ao vigente (`PLAN_CHANGED` sem gravar, senão), com
+  validação completa e publicação atômica, uma gravação por plano de cada vez; o log registra só etapa e resultado;
 - `POST /api/approve`: aprova a versão que o operador viu, pelo `plan_sha256` e a `sources_fingerprint` do
-  corpo (T6, a única escrita editorial da interface);
+  corpo (T6; com a edição da legenda, P7, uma das duas escritas editoriais da interface);
 - `POST /api/review/open|close|heartbeat|cancel`: abre, libera e renova o vínculo de revisão por página e
   cancela a janela adiantada que a página não quer mais;
 - `GET /api/review/video`: janela composta e validada, guardada no cache persistente da revisão por chave de
@@ -125,6 +135,8 @@ from .instance import Instance, remove_instance, write_instance
 from .limits import (
     BODY_DRAIN_MAX_BYTES,
     BODY_MAX_BYTES,
+    CAPTION_BODY_MAX_BYTES,
+    REQUESTS_BODY_MAX_BYTES,
     BODY_VALUE_PATTERN,
     CONTENT_SECURITY_POLICY,
     DECIMAL_PATTERN,
@@ -148,6 +160,9 @@ from .limits import (
     TOKEN_MAX_CHARS,
     TOKEN_PATTERN,
 )
+from . import overview
+from .caption_edit import write_caption_text
+from .requests import describe_requests
 from .selection import describe_selection, describe_source_selection
 from .sessions import Session, SessionStore, cookie_name, read_cookie, token_invalid
 from .state import PlanSnapshot, PlanState, StateReading, proxy_source_ids, unavailable_source_ids
@@ -159,8 +174,13 @@ _STATIC_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
+    # Fontes da marca (Space Grotesk e JetBrains Mono, OFL), locais: a CSP `default-src 'self'` as cobre, sem CDN.
+    ".ttf": "font/ttf",
+    ".woff2": "font/woff2",
 }
 _STYLE_BLOCK = re.compile(rb"<style>(.*?)</style>", re.DOTALL)
+_INVALID_HINT = b'<p>Abra a interface de novo pela CLI:</p>\n  <p class="cmd"><code>editor ui start</code></p>'
+"""Orientação da tela "Sessão inválida" (`invalid.html`, T17), trocada pela do limite de sessões em `_invalid_page`."""
 _SERVE_POLL_S = 0.25
 _DURATION_EPSILON_S = 1e-9
 
@@ -171,6 +191,8 @@ _STATUS_BY_CODE = {
     "UI_ORIGIN_INVALID": 403,
     "UI_SESSION_LIMIT": 429,
     "APPROVAL_PLAN_CHANGED": 409,
+    "PLAN_CHANGED": 409,
+    "OVERVIEW_FAILED": 500,
     "PLAN_NAME_INVALID": 400,
     "PLAN_NOT_FOUND": 404,
     "PLAN_INVALID": 409,
@@ -200,7 +222,7 @@ class Route:
     `query` lista os nomes que o pedido precisa trazer (todos, sem repetição e sem outros); `body_fields`
     é `None` quando a rota não aceita corpo, ou os campos exatos do JSON aceito no POST. `query_optional` e
     `body_optional` são os nomes que o pedido pode trazer a mais (hoje só `plan`, o plano da página); o pedido sem
-    eles é o da 2.3.0.
+    eles é o da 2.3.0. `body_max_bytes` é o teto do corpo: `BODY_MAX_BYTES` em todas, salvo a lista de pedidos.
     """
 
     path: str
@@ -210,6 +232,7 @@ class Route:
     body_fields: tuple[str, ...] | None = None
     query_optional: tuple[str, ...] = ()
     body_optional: tuple[str, ...] = ()
+    body_max_bytes: int = BODY_MAX_BYTES
 
 
 ROUTES = (
@@ -224,6 +247,12 @@ ROUTES = (
           query_optional=("plan",)),
     Route("/api/source/selection", ("GET",), "_serve_source_selection", query=("source_id", "start", "end"),
           query_optional=("plan",)),
+    Route("/api/source/strip", ("GET",), "_serve_source_strip", query=("source_id",), query_optional=("plan",)),
+    Route("/api/source/peaks", ("GET",), "_serve_source_peaks", query=("source_id",), query_optional=("plan",)),
+    Route("/api/requests/text", ("POST",), "_serve_requests_text", body_fields=("plan_sha256", "requests"),
+          body_optional=("plan",), body_max_bytes=REQUESTS_BODY_MAX_BYTES),
+    Route("/api/captions/text", ("POST",), "_serve_caption_text", body_fields=("plan_sha256", "index", "text"),
+          body_optional=("plan",), body_max_bytes=CAPTION_BODY_MAX_BYTES),
     Route("/api/approve", ("POST",), "_serve_approve", body_fields=("plan_sha256", "sources_fingerprint"),
           body_optional=("plan",)),
     Route("/api/review/open", ("POST",), "_serve_review_open", body_fields=("plan_sha256", "sources_fingerprint", "res", "t"),
@@ -313,9 +342,10 @@ def _invalid_page(code: str = "UI_TOKEN_INVALID") -> tuple[bytes, str]:
     page = found[0]
     if code == "UI_SESSION_LIMIT":
         page = page.replace(b"Sess\xc3\xa3o inv\xc3\xa1lida", "Limite de sessões".encode("utf-8"))
+        # A orientação da sessão inválida (frase e comando em linhas próprias) vira a do limite, sem comando.
         page = page.replace(
-            b"Abra a interface de novo pela CLI: editor ui start.",
-            "Duas sessões estão ativas. Feche uma delas e aguarde dois minutos antes de tentar novamente.".encode("utf-8"),
+            _INVALID_HINT,
+            "<p>Duas sessões estão ativas. Feche uma delas e aguarde dois minutos antes de tentar novamente.</p>".encode("utf-8"),
         )
     policy = CONTENT_SECURITY_POLICY
     match = _STYLE_BLOCK.search(page)
@@ -406,10 +436,20 @@ class PlanContext:
 
 
 def _plan_entry(context: PlanContext) -> dict[str, Any]:
-    """Linha do seletor de planos: o nome (nulo é a raiz) e o estado seguro dele (`StateReading.status` e o erro público)."""
+    """Linha do seletor de planos: o nome (nulo é a raiz), o estado seguro dele (`StateReading.status` e o erro público) e,
+    desde a 2.22.0 (S5), a proporção da última versão válida (`aspect_ratio`, nula sem versão válida) e a situação da
+    aprovação (`approval`: `none`, `checking`, `current` ou `stale`, a mesma do selo; nunca bloqueia na leitura das fontes).
+    """
 
     reading: StateReading = context.plan_state.read()
-    return {"name": context.name, "state": reading.status, "error": reading.error}
+    snapshot = reading.snapshot
+    return {
+        "name": context.name,
+        "state": reading.status,
+        "error": reading.error,
+        "aspect_ratio": snapshot.view["profile"]["aspect_ratio"] if snapshot is not None else None,
+        "approval": context.approval.status(reading)["state"],
+    }
 
 
 LOGGED_METHODS = frozenset({"GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"})
@@ -668,6 +708,8 @@ class UiServer(ThreadingHTTPServer):
         self._root_context = PlanContext(None, self.plan_state, self.approval)
         self._contexts: dict[str, PlanContext] = {}
         self._contexts_lock = threading.Lock()
+        # Uma gravação de legenda por plano de cada vez (P7); a chave é o nome do plano (`None` é a raiz).
+        self._plan_write_locks: dict[str | None, threading.Lock] = {}
         if preload is None:
             preload = os.environ.get(PRELOAD_ENV) != "0"
         self.review = review.ReviewManager(root, current=self.plan_state.require_review_snapshot,
@@ -770,6 +812,12 @@ class UiServer(ThreadingHTTPServer):
                 state.start()
                 context = self._contexts[name] = PlanContext(name, state, approval)
             return context
+
+    def plan_write_lock(self, name: str | None) -> threading.Lock:
+        """Trava das gravações do plano `name` (a raiz com `None`): duas edições de legenda do mesmo plano nunca se cruzam."""
+
+        with self._contexts_lock:
+            return self._plan_write_locks.setdefault(name, threading.Lock())
 
     def log(self, line: str) -> None:
         """Registra uma linha segura de log (o chamador nunca passa query, cookie nem token)."""
@@ -1010,6 +1058,12 @@ class UiRequestHandler(BaseHTTPRequestHandler):
 
         self._drain_body()
         status = status if status is not None else status_for(error)
+        if status >= 500:
+            # A linha de acesso só diz "500": aqui fica a causa, só por código e tipo (a mensagem e o encadeamento podem ter
+            # caminho do disco), na rota registrada, sem query. Foi o que faltou para o áudio 500 do S04E53 (2026-11-29).
+            cause = error.__cause__ or error.__context__
+            self.server.log(f"ui: falha em {self._log_path}: {error.code}"
+                            + (f" ({type(cause).__name__})" if cause is not None else ""))
         if error.code in {"UI_TOKEN_INVALID", "UI_SESSION_LIMIT"} and not path.startswith(API_PREFIX):
             page, policy = _invalid_page(error.code)
             # A tela não traz o código no corpo; o cabeçalho o deixa legível a quem chama por script.
@@ -1142,12 +1196,11 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         if route.body_fields is None and raw not in (None, "0"):
             raise _argument_error()
 
-    def read_json_body(self, route: Route) -> dict[str, str]:
-        """Corpo JSON da rota: objeto com os campos de `route.body_fields`, cada um com 64 hexadecimais, até 1 KiB.
+    def _read_json_object(self, route: Route) -> dict[str, Any]:
+        """Lê o corpo JSON da rota: `Content-Length` decimal até `route.body_max_bytes`, UTF-8, objeto sem chave repetida.
 
-        Os campos de `route.body_optional` (o `plan`) podem vir a mais, como texto não vazio (o tamanho cabe ao teto do corpo); o que o nome
-        significa é de `UiServer.plan_context`, não daqui. Usada pela aprovação (`_serve_approve`); a recusa é sempre
-        `ARGUMENT_INVALID`, sem repetir o corpo.
+        Fonte única da leitura do corpo das rotas POST; os valores de cada campo são validados por quem chama. A recusa é
+        sempre `ARGUMENT_INVALID`, sem repetir o corpo.
         """
 
         raw = self.headers.get("Content-Length")
@@ -1156,7 +1209,7 @@ class UiRequestHandler(BaseHTTPRequestHandler):
             or raw is None
             or not raw.isascii()
             or not raw.isdigit()
-            or not 0 < int(raw) <= BODY_MAX_BYTES
+            or not 0 < int(raw) <= route.body_max_bytes
         ):
             raise _argument_error()
         content = self.rfile.read(int(raw))
@@ -1165,9 +1218,21 @@ class UiRequestHandler(BaseHTTPRequestHandler):
             body = json.loads(content.decode("utf-8"), object_pairs_hook=reject_duplicate_json_keys)
         except (UnicodeError, ValueError) as error:
             raise _argument_error() from error
+        if not isinstance(body, dict):
+            raise _argument_error()
+        return body
+
+    def read_json_body(self, route: Route) -> dict[str, str]:
+        """Corpo JSON da rota: objeto com os campos de `route.body_fields`, cada um com 64 hexadecimais, até 1 KiB.
+
+        Os campos de `route.body_optional` (o `plan`) podem vir a mais, como texto não vazio (o tamanho cabe ao teto do corpo); o que o nome
+        significa é de `UiServer.plan_context`, não daqui. Usada pela aprovação (`_serve_approve`); a recusa é sempre
+        `ARGUMENT_INVALID`, sem repetir o corpo.
+        """
+
+        body = self._read_json_object(route)
         if (
-            not isinstance(body, dict)
-            or not set(route.body_fields) <= set(body) <= {*route.body_fields, *route.body_optional}
+            not set(route.body_fields) <= set(body) <= {*route.body_fields, *route.body_optional}
             or any(
                 not isinstance(value, str)
                 or (not value if name in route.body_optional else BODY_VALUE_PATTERN.fullmatch(value) is None)
@@ -1198,17 +1263,9 @@ class UiRequestHandler(BaseHTTPRequestHandler):
 
     def _review_body(self, route: Route) -> dict[str, str]:
         """Lê um corpo pequeno com campos exatos (mais o `plan`, se a rota o aceita); cada rota valida os valores na borda."""
-        raw = self.headers.get("Content-Length")
-        if (raw is None or not raw.isascii() or not raw.isdigit() or not 0 < int(raw) <= BODY_MAX_BYTES):
-            raise _argument_error()
-        content = self.rfile.read(int(raw))
-        self._body_consumed = True
-        try:
-            value = json.loads(content.decode("utf-8"), object_pairs_hook=reject_duplicate_json_keys)
-        except (ValueError, UnicodeError) as error:
-            raise _argument_error() from error
+        value = self._read_json_object(route)
         required = set(route.body_fields or ())
-        if (not isinstance(value, dict) or not required <= set(value) <= required | set(route.body_optional)
+        if (not required <= set(value) <= required | set(route.body_optional)
             or any(not isinstance(v, str) or not v or (k not in route.body_optional and len(v) > TOKEN_MAX_CHARS)
                    for k, v in value.items())):
             raise _argument_error()
@@ -1398,6 +1455,9 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         O persistido (`_serve_persisted_audio`) é preferido: sem FFmpeg e com o normalizador contínuo desde a origem. Enquanto a
         pré-carga não o terminou, ou se ele não se provar íntegro, vale o fluxo do cursor, com priming obtido do mesmo encoder
         (P11): normalizador e limiter partem frios no cursor e o processo segue até o fim da montagem.
+
+        Um pedido substituído por outro mais novo do mesmo vínculo (o encoder é trocado por tipo) responde 409, não 500, e toda
+        falha antes do primeiro byte registra no log só a etapa e o motivo (SEC-01; erro de 2026-11-19, A17).
         """
         params = parse_query(raw_query, route.query, max_chars={"lease": TOKEN_MAX_CHARS})
         lease = self._review_lease(params["lease"])
@@ -1407,8 +1467,8 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         frame = live.review_frame_index(start, snapshot.duration_s, rate)
         if self._serve_persisted_audio(lease, frame, rate):
             return
-        # Plano que normaliza: o áudio só sai com o ganho da full já medido (decisão 14 da phase 15); até lá a rota
-        # responde como "sem áudio" (204) e a página o pede de novo quando a medição termina, sem recarregar.
+        # Plano que normaliza: o áudio sai com o ganho da full já medido ou, durante a medição, com a estimativa no PCM
+        # (UI-04, 2.23.0); antes da estimativa a rota responde como "sem áudio" (204) e a página o pede de novo, sem recarregar.
         gain_ready, gain_db = self.server.review.audio_gain(snapshot)
         if not gain_ready:
             self._send(204, b"", "audio/mp4")
@@ -1417,7 +1477,7 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         if render.graph.audio_label is None:
             self._send(204, b"", "audio/mp4")
             return
-        kind = "review-audio-" + lease.token
+        kind = playback.review_audio_kind(lease.token)
         with live.filter_script(self.server.root, render) as script:
             child = self.server.review.start_audio(lease, live.live_arguments(render, script,
                 live.review_audio_output_arguments(render)), abandoned=self._client_gone)
@@ -1439,6 +1499,7 @@ class UiRequestHandler(BaseHTTPRequestHandler):
 
             reader = threading.Thread(target=drain, daemon=True)
             reader.start()
+            stage = "inicialização do encoder"
             try:
                 assert child.stdout is not None
                 timer = threading.Timer(30, playback.kill_process, args=(child,))
@@ -1449,6 +1510,7 @@ class UiRequestHandler(BaseHTTPRequestHandler):
                     codec = review.audio_codec(initialization)
                 finally:
                     timer.cancel()
+                stage = "metadados do encoder"
                 if not ready.wait(30) or not metadata or child.poll() not in (None, 0):
                     raise playback.playback_failed()
                 priming = metadata[0]
@@ -1468,6 +1530,18 @@ class UiRequestHandler(BaseHTTPRequestHandler):
                 while chunk := child.stdout.read1(65536):
                     self.wfile.write(chunk)
                     self.server.touch()
+            except CliError as error:
+                # Antes do primeiro byte: um encoder que morreu porque um pedido mais novo o substituiu (busca do cursor,
+                # nova tentativa da página) não é falha do servidor (A17): responde 409, sem 500. Qualquer outra falha
+                # segue como erro público e deixa no log só a etapa e o motivo (SEC-01), sem caminho, comando nem token.
+                superseded = self.server.review.audio_superseded(lease, child)
+                code = child.poll()
+                reason = "substituído por pedido mais novo" if superseded else (
+                    f"encoder encerrou com código {code}" if code is not None else "encoder sem resposta no prazo")
+                self.server.log(f"ui: áudio da revisão falhou etapa={stage} motivo={reason}")
+                if superseded:
+                    raise HttpRefusal(error, 409) from error
+                raise
             finally:
                 playback.finalize_process(child)
                 lease.session.slots.release(kind, child)
@@ -1536,7 +1610,20 @@ class UiRequestHandler(BaseHTTPRequestHandler):
             "plans": [_plan_entry(item) for item in contexts],
             "plans_error": plans_error,
         }
-        self._send_json(200, success_envelope("ui state", data))
+        # `ETag` (2.18.0): a página consulta o estado a cada segundo e quase sempre nada mudou. O corpo é o mesmo texto
+        # enquanto nada muda, então o hash dele identifica a versão; com o `If-None-Match` igual a resposta é 304 sem corpo
+        # e a página reaplica a resposta que já tem. O corpo ainda é montado aqui (o estado vem do disco e das vagas), o que
+        # se poupa é o envio e o `JSON.parse` de uma visão que pesa em planos grandes.
+        body = serialize_envelope(success_envelope("ui state", data)).encode("utf-8")
+        etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self._send_security_headers()
+            self.end_headers()
+            return
+        self._send(200, body, "application/json; charset=utf-8", headers={"ETag": etag})
 
     def _serve_stream(self, route: Route, raw_query: str) -> None:
         """`GET /api/stream`: MP4 fragmentado da montagem de `t` ao fim, pelo mesmo núcleo da T1.
@@ -1549,7 +1636,7 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         params, context = self._query_context(route, raw_query)
         start_s, resolution = _decimal(params["t"]), _resolution(params["res"])
         snapshot = context.plan_state.require_snapshot()
-        # O stream legado leva o mesmo ganho da full; sem ele medido (plano que normaliza) sai sem áudio, nunca com outro volume.
+        # O stream legado leva o mesmo ganho do áudio da revisão (o final ou a estimativa, UI-04); sem nenhum dos dois sai sem áudio.
         gain_ready, gain_db = self.server.review.audio_gain(snapshot)
         render = live.prepare_live(self.server.root, snapshot.document, snapshot.validation, start_s, resolution,
                                    audio=gain_ready, audio_gain_db=gain_db)
@@ -1599,8 +1686,10 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         params, context = self._query_context(route, raw_query)
         start_s, resolution = _decimal(params["t"]), _resolution(params["res"])
         snapshot = context.plan_state.require_snapshot()
+        # `frames=1`: o grafo só cruza o quadro pedido, como no `live.extract_frame`; de T ao fim do plano, o quadro de
+        # um episódio longo levava de 20 a 83 s e estourava `SCRUB_TIMEOUT_S`.
         render = live.prepare_live(
-            self.server.root, snapshot.document, snapshot.validation, start_s, resolution, audio=False
+            self.server.root, snapshot.document, snapshot.validation, start_s, resolution, audio=False, frames=1
         )
         assert self._session is not None
         with live.filter_script(self.server.root, render) as script:
@@ -1622,7 +1711,7 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, success_envelope("ui selection", data))
 
     def _serve_approve(self, route: Route, raw_query: str) -> None:
-        """`POST /api/approve`: aprova a versão exibida do plano da página, a única escrita da interface (F8, phase 12).
+        """`POST /api/approve`: aprova a versão exibida do plano da página (F8, phase 12); com a edição da legenda (P7), uma das duas escritas editoriais da interface.
 
         O corpo já passou pela allowlist (`plan_sha256` e `sources_fingerprint`, 64 hexadecimais, e o `plan` opcional, a raiz
         sem ele); o plano é resolvido por `UiServer.plan_context` antes de tudo e a gravação vai só ao `approval.json` dele. A
@@ -1640,6 +1729,69 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         context.approval.remember_current(body["plan_sha256"], body["sources_fingerprint"], result["approved_at"])
         data = {"approved_at": result["approved_at"], "plan_sha256": result["plan_sha256"]}
         self._send_json(200, success_envelope("ui approve", data))
+
+    def _serve_requests_text(self, route: Route, raw_query: str) -> None:
+        """`POST /api/requests/text`: o texto "Copiar pedidos para IA" da lista de pedidos da página (P6). Só lê.
+
+        Corpo: `plan_sha256` (64 hexadecimais, a versão que a página exibe), `requests` (a lista, validada pedido a pedido em
+        `requests.describe_requests`) e o `plan` opcional. Versão diferente da vigente é `PLAN_CHANGED` (409): os tempos da
+        lista deixaram de valer e a página a descarta. Nada é gravado e o log registra só método, rota e status, nunca a
+        nota escrita pelo humano.
+        """
+
+        parse_query(raw_query, route.query)
+        body = self._read_json_object(route)
+        required = set(route.body_fields or ())
+        plan_sha256 = body.get("plan_sha256")
+        if (
+            not required <= set(body) <= required | set(route.body_optional)
+            or not isinstance(plan_sha256, str)
+            or BODY_VALUE_PATTERN.fullmatch(plan_sha256) is None
+            or ("plan" in body and (not isinstance(body["plan"], str) or not body["plan"]))
+        ):
+            raise _argument_error()
+        context = self._body_context(body)
+        snapshot = context.plan_state.require_snapshot()
+        if snapshot.plan_sha256 != plan_sha256:
+            raise CliError(
+                code="PLAN_CHANGED",
+                message="O plano mudou depois que a lista foi feita. Os pedidos valiam para a versão anterior.",
+                exit_code=EXIT_CODES["STATE"],
+            )
+        data = describe_requests(snapshot, self.server.root.name, body["requests"], context.name)
+        self._send_json(200, success_envelope("ui requests", data))
+
+    def _serve_caption_text(self, route: Route, raw_query: str) -> None:
+        """`POST /api/captions/text`: grava o texto de uma legenda no plano da página (P7), a única escrita da interface no plano.
+
+        Corpo: `plan_sha256` (64 hexadecimais, a versão exibida), `index` (inteiro JSON, item de `captions.items` em base 1),
+        `text` (o texto novo) e o `plan` opcional. A gravação é de `caption_edit.write_caption_text`, sob a trava do plano;
+        o log diz só se gravou ou o código da recusa, nunca o texto.
+        """
+
+        parse_query(raw_query, route.query)
+        body = self._read_json_object(route)
+        required = set(route.body_fields or ())
+        plan_sha256 = body.get("plan_sha256")
+        index = body.get("index")
+        if (
+            not required <= set(body) <= required | set(route.body_optional)
+            or not isinstance(plan_sha256, str)
+            or BODY_VALUE_PATTERN.fullmatch(plan_sha256) is None
+            or isinstance(index, bool)
+            or not isinstance(index, int)
+            or ("plan" in body and (not isinstance(body["plan"], str) or not body["plan"]))
+        ):
+            raise _argument_error()
+        context = self._body_context(body)
+        with self.server.plan_write_lock(context.name):
+            try:
+                result = write_caption_text(context.approval.resolved, plan_sha256, index, body["text"])
+            except CliError as error:
+                self.server.log(f"ui: legenda não gravada ({error.code})")
+                raise
+        self.server.log("ui: legenda gravada")
+        self._send_json(200, success_envelope("ui caption text", result))
 
     # --- Rotas do modo Fonte (T5) ---
 
@@ -1681,6 +1833,33 @@ class UiRequestHandler(BaseHTTPRequestHandler):
             self._session.slots, live.source_frame_arguments(render), playback.slot_kind("frame", context.name)
         )
         self._send(200, jpeg, "image/jpeg", headers={"X-Editor-Start-S": f"{render.start_s:.6f}"})
+
+    def _serve_source_strip(self, route: Route, raw_query: str) -> None:
+        """`GET /api/source/strip`: JPEG da tira de quadros da fonte de vídeo inteira, com o número e o tamanho dos quadros.
+
+        Só fonte de vídeo do plano (a de áudio é `ARGUMENT_INVALID`); o arquivo vem do plano, nunca do navegador.
+        """
+
+        params, source_id, context = self._source_params(route, raw_query)
+        snapshot = context.plan_state.require_snapshot()
+        record = live.source_record(snapshot.validation, source_id)
+        # Proxy da fonte quando existe, senão NVDEC antes da CPU (`ReviewManager.overview_read`, 2026-11-29).
+        review_manager = self.server.review
+        with review_manager.overview_read(record) as (proxy_path, gpu):
+            strip = overview.build_strip(record, proxy_path, gpu=gpu, on_gpu_failure=review_manager.gpu_failed)
+        self._send(200, strip["jpeg"], "image/jpeg", headers={
+            "X-Editor-Tiles": str(strip["tiles"]),
+            "X-Editor-Tile-Width": str(strip["tile_width"]),
+            "X-Editor-Tile-Height": str(strip["tile_height"]),
+        })
+
+    def _serve_source_peaks(self, route: Route, raw_query: str) -> None:
+        """`GET /api/source/peaks`: picos do áudio da fonte inteira (`buckets`, `peaks` de 0 a 255 e `has_audio`)."""
+
+        params, source_id, context = self._source_params(route, raw_query)
+        snapshot = context.plan_state.require_snapshot()
+        data = overview.build_peaks(live.source_record(snapshot.validation, source_id))
+        self._send_json(200, success_envelope("ui source peaks", data))
 
     def _serve_source_selection(self, route: Route, raw_query: str) -> None:
         """`GET /api/source/selection`: o trecho `[start, end]` da fonte: situação, partes usadas e texto "Copiar para IA".

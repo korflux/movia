@@ -12,5 +12,6 @@ Mapa do pacote:
 - `approval`: conferência em segundo plano e selo da aprovação exibida;
 - `static/`: HTML, CSS e JS empacotados, a única mídia que o servidor lê do disco.
 
-A interface é só leitura (SEC-01): a única escrita editorial é a aprovação (`POST /api/approve`, `approval.json` v2).
+As escritas editoriais da interface (SEC-01) são duas: a aprovação (`POST /api/approve`, `approval.json` v2) e, desde a 2.20.0, o
+texto de uma legenda do plano exibido (`POST /api/captions/text`, `caption_edit.py`, P7).
 """

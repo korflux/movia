@@ -43,7 +43,8 @@ LEGACY_DATA_KEYS = {
         "plan_path", "relative_plan_path", "schema_version", "plan_sha256", "canonical_json", "source_count",
         "segment_count", "cut_count", "layer_count", "profile", "sources", "audio_processing", "timeline",
     },
-    "approve": {"artifact_path", "relative_artifact_path", "approved_at", "plan_sha256", "sources"},
+    # O plano do fixture tem texto: desde a 2.14.0 o registro vincula as fontes tipográficas (`fonts`) e os `.cube` (`luts`).
+    "approve": {"artifact_path", "relative_artifact_path", "approved_at", "plan_sha256", "sources", "fonts", "luts"},
     "preview": {
         "artifact_path", "relative_artifact_path", "plan_sha256", "duration_seconds", "timeline_duration_seconds",
         "source_count", "segment_count", "cut_count", "layer_count", "profile", "video", "audio", "decode", "proxy",
@@ -232,7 +233,7 @@ class PlanIsolationTests(unittest.TestCase):
             self.assertFalse((workdir / "approval.json").exists())
             record = json.loads((workdir / "plans" / "a" / "approval.json").read_text(encoding="utf-8"))
             plan_a = json.loads((workdir / "plans" / "a" / "plan.json").read_text(encoding="utf-8"))
-            self.assertEqual(record["schema_version"], 2)
+            self.assertEqual(record["schema_version"], 3)
             self.assertEqual(record["plan_sha256"], payload["data"]["plan_sha256"])
             self.assertEqual([item["source_id"] for item in record["sources"]], [item["id"] for item in plan_a["sources"]])
             self.assertEqual(list((workdir / ".tmp").iterdir()), [])

@@ -1,6 +1,7 @@
-"""Registro atômico da aprovação v2 (plano e fontes), sua forma condicionada e sua verificação.
+"""Registro atômico da aprovação (v2, ou v3 com texto ou cor ativa), sua forma condicionada e sua verificação.
 
-A aprovação vincula o hash canônico do plano e o SHA-256 de cada fonte declarada. Ela não olha
+A aprovação vincula o hash canônico do plano e o SHA-256 de cada fonte declarada; a v3 soma o SHA-256 de cada fonte
+tipográfica e de cada `.cube` (`fonts` e `luts`). Ela não olha
 `preview.mp4`: a preview é só uma exportação opcional e nunca decide se a full pode ser gerada.
 
 Cada plano do trabalho (a raiz ou `plans/<nome>/`) tem o próprio `approval.json`, ao lado do `plan.json`
@@ -45,12 +46,14 @@ from ..workdir import (
     relative_artifact_path,
 )
 from .hashes import sha256_file
+from ..plan.validation import color_active
 
 
 MAX_APPROVAL_BYTES = 64 * 1024
 """Limite suficiente para o registro local e para impedir payloads arbitrários."""
 APPROVAL_SCHEMA_VERSION = 2
-"""Versão do `approval.json`: a v1 (que vinculava `preview_sha256`) é tratada como obsoleta."""
+"""Versão do `approval.json` de plano sem texto, sem LUT, sem look e sem fonte de vídeo em faixa cheia: a v1 (que
+vinculava `preview_sha256`) é tratada como obsoleta e este registro é o da 2.13.0, byte a byte."""
 APPROVAL_FIELDS = {
     "schema_version",
     "approved_at",
@@ -58,6 +61,16 @@ APPROVAL_FIELDS = {
     "sources",
 }
 SOURCE_APPROVAL_FIELDS = {"source_id", "sha256"}
+APPROVAL_BINDING_SCHEMA_VERSION = 3
+"""Versão do `approval.json` de plano com texto ou cor ativa (`plan.validation.color_active`): além do plano e das fontes
+de mídia, vincula o conteúdo de cada fonte tipográfica resolvida (`fonts`) e de cada `.cube` (`luts`). A regra de qual
+versão o plano exige é `_required_version`; plano que exige a v3 e tem registro v2 (ou o inverso) é `APPROVAL_STALE`, o
+que pede uma reaprovação única ao migrar da 2.13.0."""
+APPROVAL_BINDING_FIELDS = APPROVAL_FIELDS | {"fonts", "luts"}
+FONT_APPROVAL_FIELDS = {"name", "sha256"}
+"""Fonte tipográfica vinculada: o nome declarado na camada (nunca o caminho do usuário) e o SHA-256 do arquivo resolvido."""
+LUT_APPROVAL_FIELDS = {"path", "sha256"}
+"""`.cube` vinculado: o caminho declarado no plano e o SHA-256 do arquivo resolvido."""
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -116,6 +129,52 @@ def _hash_sources(validation: dict[str, Any]) -> list[dict[str, str]]:
     return source_hashes
 
 
+def _required_version(validation: Mapping[str, Any]) -> int:
+    """Versão do registro que o plano exige: a v3 com texto (fonte tipográfica resolvida) ou cor ativa, a v2 sem eles."""
+
+    if validation.get("_resolved_font_files") or color_active(dict(validation)):
+        return APPROVAL_BINDING_SCHEMA_VERSION
+    return APPROVAL_SCHEMA_VERSION
+
+
+def bound_files(validation: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    """`(tipo, nome ou caminho declarado, caminho resolvido)` de cada fonte tipográfica e `.cube` que a aprovação vincula.
+
+    Fonte única da lista que `_hash_bindings` (SHA-256 gravado), `sources_fingerprint` (impressão do selo e do botão) e a
+    vigia da interface (`ui/state.py`) leem: os três olham exatamente os mesmos arquivos. Fontes tipográficas primeiro, depois os
+    `.cube`, cada grupo ordenado pelo nome ou caminho declarado. Vazia em plano sem texto e sem `.cube`.
+    """
+
+    fonts = [("font", name, str(path)) for name, path in sorted(validation.get("_resolved_font_files", {}).items())]
+    luts = [("lut", name, str(path)) for name, path in sorted(validation.get("_resolved_lut_files", {}).items())]
+    return [*fonts, *luts]
+
+
+def _hash_bindings(validation: Mapping[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """SHA-256 de cada fonte tipográfica e de cada `.cube` do plano, ordenados pelo nome e pelo caminho declarados.
+
+    Vem de `_resolved_font_files` e `_resolved_lut_files` (a mesma lista que a impressão da interface lê). Arquivo
+    ausente ou ilegível é `SOURCE_INVALID`, como uma fonte de mídia.
+    """
+
+    def digest(raw_path: str) -> str:
+        path = Path(raw_path)
+        if not is_regular_path(path):
+            raise _error(
+                "SOURCE_INVALID", "Um arquivo vinculado ao plano não está disponível para aprovação.", EXIT_CODES["MEDIA"]
+            )
+        try:
+            return sha256_file(path)
+        except OSError as error:
+            raise _error(
+                "SOURCE_INVALID", "Não foi possível ler um arquivo vinculado ao plano para aprovação.", EXIT_CODES["MEDIA"]
+            ) from error
+
+    fonts = [{"name": name, "sha256": digest(path)} for kind, name, path in bound_files(validation) if kind == "font"]
+    luts = [{"path": name, "sha256": digest(path)} for kind, name, path in bound_files(validation) if kind == "lut"]
+    return fonts, luts
+
+
 def sources_fingerprint(validation: Mapping[str, Any]) -> str:
     """Impressão leve das fontes do plano validado: SHA-256 da lista canônica de tamanho e `mtime_ns`.
 
@@ -123,6 +182,11 @@ def sources_fingerprint(validation: Mapping[str, Any]) -> str:
     aprovação condicionada a recalcula (por esta mesma função) para detectar fonte trocada sem
     ler a mídia inteira. A lista segue a ordem do plano, com `source_id`, `size_bytes` e `mtime_ns`
     lidos do arquivo no momento da chamada, não do que a validação sondou antes.
+
+    Com texto ou `.cube` no plano, a lista ganha uma entrada por arquivo de `bound_files` (`kind`, `name`, tamanho e
+    `mtime_ns`), de modo que trocar uma fonte tipográfica ou um `.cube` vinculado muda a impressão: o selo deixa de dizer
+    "em dia" e a página recarrega a versão, e o botão de aprovar só grava o que a página mostrou. Plano sem eles tem a
+    impressão de antes, byte a byte.
 
     ponytail: tamanho e `mtime_ns` não detectam uma troca que preserve os dois, usar hash parcial
     do conteúdo na impressão se esse caso aparecer; o SHA-256 completo gravado na aprovação e
@@ -146,6 +210,16 @@ def sources_fingerprint(validation: Mapping[str, Any]) -> str:
                 "mtime_ns": metadata.st_mtime_ns,
             }
         )
+    for kind, name, path in bound_files(validation):
+        try:
+            metadata = os.stat(Path(path))
+        except OSError as error:
+            raise _error(
+                "SOURCE_INVALID",
+                "Não foi possível ler um arquivo vinculado ao plano para aprovação.",
+                EXIT_CODES["MEDIA"],
+            ) from error
+        entries.append({"kind": kind, "name": name, "size_bytes": metadata.st_size, "mtime_ns": metadata.st_mtime_ns})
     return canonical_sha256(entries)
 
 
@@ -179,7 +253,7 @@ def _validate_sha256(value: object, field: str) -> None:
 
 
 def _read_approval(path: Path) -> dict[str, Any]:
-    """Lê e valida estruturalmente o approval.json v2 antes de comparar seus hashes."""
+    """Lê e valida estruturalmente o approval.json (v2, ou v3 com `fonts` e `luts`) antes de comparar seus hashes."""
 
     if not path.exists():
         raise _error(
@@ -206,12 +280,10 @@ def _read_approval(path: Path) -> dict[str, Any]:
         raise _approval_stale("O registro de aprovação não possui o schema esperado.")
     # A versão vem antes dos campos: um registro v1 (com `preview_sha256`) deve dizer que é obsoleto
     # e pedir nova aprovação, em vez de parecer apenas malformado.
-    if (
-        isinstance(payload.get("schema_version"), bool)
-        or payload.get("schema_version") != APPROVAL_SCHEMA_VERSION
-    ):
+    version = payload.get("schema_version")
+    if isinstance(version, bool) or version not in (APPROVAL_SCHEMA_VERSION, APPROVAL_BINDING_SCHEMA_VERSION):
         raise _approval_stale("O registro de aprovação usa uma versão obsoleta. Aprove o plano novamente.")
-    if set(payload) != APPROVAL_FIELDS:
+    if set(payload) != (APPROVAL_FIELDS if version == APPROVAL_SCHEMA_VERSION else APPROVAL_BINDING_FIELDS):
         raise _approval_stale("O registro de aprovação não possui o schema esperado.")
 
     approved_at = payload.get("approved_at")
@@ -234,6 +306,15 @@ def _read_approval(path: Path) -> dict[str, Any]:
         if not isinstance(source.get("source_id"), str):
             raise _approval_stale("Uma fonte do registro de aprovação é inválida.")
         _validate_sha256(source.get("sha256"), "sources.sha256")
+    if version == APPROVAL_BINDING_SCHEMA_VERSION:
+        for field, allowed, key in (("fonts", FONT_APPROVAL_FIELDS, "name"), ("luts", LUT_APPROVAL_FIELDS, "path")):
+            entries = payload.get(field)
+            if not isinstance(entries, list):
+                raise _approval_stale(f"A lista {field} da aprovação é inválida.")
+            for entry in entries:
+                if not isinstance(entry, Mapping) or set(entry) != allowed or not isinstance(entry.get(key), str):
+                    raise _approval_stale(f"Um item de {field} do registro de aprovação é inválido.")
+                _validate_sha256(entry.get("sha256"), f"{field}.sha256")
     return payload
 
 
@@ -256,9 +337,10 @@ def verify_approval(
 ) -> dict[str, Any]:
     """Recalcula plano e fontes e libera a full somente com hashes coincidentes com a aprovação do próprio plano.
 
-    Não consulta `preview.mp4`: a aprovação v2 vincula só o plano e as fontes. Qualquer divergência,
-    registro v1 ou registro corrompido vira `APPROVAL_STALE`; a ausência do arquivo é
-    `APPROVAL_REQUIRED`.
+    Não consulta `preview.mp4`. A aprovação v2 (plano sem texto nem cor ativa) vincula só o plano e as fontes de mídia;
+    a v3 (com texto, LUT, look ou fonte em faixa cheia) vincula também `fonts` e `luts`, e o registro da versão errada para
+    o plano é `APPROVAL_STALE`. Qualquer divergência, registro v1 ou registro corrompido vira `APPROVAL_STALE`; a ausência
+    do arquivo é `APPROVAL_REQUIRED`.
     """
 
     approval = read_approval(workdir)
@@ -277,6 +359,17 @@ def verify_approval(
         raise _approval_stale(
             "A aprovação não corresponde ao plano ou às fontes atuais."
         )
+    if approval["schema_version"] != _required_version(validation):
+        raise _approval_stale(
+            "A aprovação não cobre as fontes tipográficas e a cor do plano atual. Aprove o plano novamente."
+        )
+    if approval["schema_version"] == APPROVAL_BINDING_SCHEMA_VERSION:
+        try:
+            fonts, luts = _hash_bindings(validation)
+        except (CliError, OSError) as error:
+            raise _approval_stale("A aprovação não pôde ser comparada com os artefatos atuais.") from error
+        if approval["fonts"] != fonts or approval["luts"] != luts:
+            raise _approval_stale("A aprovação não corresponde às fontes tipográficas ou aos arquivos de LUT atuais.")
     return approval
 
 
@@ -286,7 +379,7 @@ def _approve(
     *,
     check_plans: bool,
 ) -> dict[str, Any]:
-    """Valida o plano, calcula os hashes das fontes e publica `approval.json` v2 atomicamente.
+    """Valida o plano, calcula os hashes das fontes (com texto ou cor ativa, também os das fontes tipográficas e dos `.cube`) e publica `approval.json` atomicamente.
 
     `expected` é `(plan_sha256, sources_fingerprint)` da versão que o chamador exibiu, ou `None` para
     aprovar o estado atual sem condição. Com `expected`, a divergência de qualquer um dos dois é
@@ -316,14 +409,19 @@ def _approve(
 
     approved_at = _approved_at()
     source_hashes = _hash_sources(validation)
+    version = _required_version(validation)
+    bindings: dict[str, list[dict[str, str]]] = {}
+    if version == APPROVAL_BINDING_SCHEMA_VERSION:
+        bindings["fonts"], bindings["luts"] = _hash_bindings(validation)
     if expected is not None and sources_fingerprint(validation) != expected[1]:
         raise _plan_changed()
 
     document = {
-        "schema_version": APPROVAL_SCHEMA_VERSION,
+        "schema_version": version,
         "approved_at": approved_at,
         "plan_sha256": str(validation["plan_sha256"]),
         "sources": source_hashes,
+        **bindings,
     }
     publish_approval_atomic(layout, _serialize_approval(document))
     return {
@@ -332,12 +430,13 @@ def _approve(
         "approved_at": approved_at,
         "plan_sha256": document["plan_sha256"],
         "sources": source_hashes,
+        **bindings,
         **unreadable_plans_field(unreadable),
     }
 
 
 def approve_workdir(workdir: str | Path | ResolvedPlan) -> dict[str, Any]:
-    """Caminho da CLI: valida o plano escolhido e publica a aprovação v2 dele, sem exigir preview.
+    """Caminho da CLI: valida o plano escolhido e publica a aprovação dele (v2, ou v3 com texto ou cor ativa), sem exigir preview.
 
     Recusa `SOURCE_ID_CONFLICT` antes de gravar e avisa os outros planos ilegíveis em `unreadable_plans`.
     """

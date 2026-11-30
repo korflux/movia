@@ -1,4 +1,5 @@
-// Avisos da tela: toast, faixa de estado e cabeçalho do trabalho (nome, hash do plano, selo de versão).
+// Avisos da tela: toast, faixa de estado, cabeçalho do trabalho (nome, hash do plano, selo de versão) e o "Plano válido"
+// da barra de estado do rodapé.
 //
 // A faixa de estado mostra o código e a mensagem segura de um plano inválido (a interface continua com a
 // última versão válida, marcada como desatualizada), a perda de conexão com o servidor ou a recusa da última
@@ -16,6 +17,7 @@ const dom = {
   staleBadge: document.getElementById("stale-badge"),
   planHash: document.getElementById("plan-hash"),
   workdirName: document.getElementById("workdir-name"),
+  planHealth: document.getElementById("plan-health"),
 };
 
 let toastTimer = null;
@@ -46,6 +48,14 @@ export function renderStatus() {
   dom.statusbar.hidden = content === null;
   dom.statusbar.replaceChildren();
   if (content !== null) {
+    // Ícone de erro (T15), do sprite: a faixa nunca depende só da cor.
+    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    icon.setAttribute("class", "icon icon-small status-icon");
+    icon.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#i-error");
+    icon.append(use);
+    dom.statusbar.append(icon);
     const text = document.createElement("span");
     text.className = "status-text";
     text.textContent = content.message;
@@ -59,6 +69,8 @@ export function renderStatus() {
     dom.statusbar.append(text);
   }
   dom.staleBadge.hidden = state.status !== "outdated";
+  // Barra de estado do rodapé: "Plano válido" só com o plano em dia; os outros estados já têm a faixa de erro e o selo.
+  dom.planHealth.hidden = state.status !== "ready";
   dom.workdirName.textContent = state.workdirName || "Editor";
   dom.workdirName.title = state.workdirName;
   document.title = state.workdirName ? `${state.workdirName} · Editor` : "Editor, revisão da montagem";

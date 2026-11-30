@@ -33,6 +33,7 @@ from .. import media
 from ..contracts import EXIT_CODES, CliError
 from ..workdir import validate_source_id, validate_workdir
 from .captions import parse_decimal, parse_window
+from .speech import same_source
 from .transcript import Word, invalid_error, read_transcription
 
 
@@ -129,18 +130,15 @@ def _inspect_current_source(path: str, size_bytes: int, duration_seconds: float)
     """Inspeciona a fonte registrada na transcrição e prova que é a mesma (tamanho e duração em 6 casas).
 
     A prova é por `size_bytes` e `duration_seconds`, sem recalcular SHA-256 (decisão 12): barata e
-    suficiente para pegar fonte trocada ou regravada. Fonte ausente é `ANALYSIS_STALE`, conferida antes
-    do FFprobe porque `inspect_source` trata caminho inexistente como mídia ilegível (`SOURCE_INVALID`).
+    suficiente para pegar fonte trocada ou regravada; o predicado é `speech.same_source`, fonte única também do
+    ducking. Fonte ausente é `ANALYSIS_STALE`, conferida antes do FFprobe porque `inspect_source` trata caminho
+    inexistente como mídia ilegível (`SOURCE_INVALID`).
     """
 
     if not os.path.lexists(path):
         raise _stale_error()
     metadata = media.inspect_source(path, require_audio=False)
-    if (
-        metadata.size_bytes != size_bytes
-        or metadata.duration_seconds is None
-        or round(metadata.duration_seconds, _TIME_DECIMALS) != round(duration_seconds, _TIME_DECIMALS)
-    ):
+    if not same_source(metadata.size_bytes, metadata.duration_seconds, size_bytes, duration_seconds):
         raise _stale_error()
     return metadata
 
