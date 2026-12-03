@@ -5,14 +5,14 @@ capacidades aponta uma dependência ausente.
 
 ## Dependências para executar o editor
 
-O editor opera localmente no Windows e precisa de:
+O editor opera localmente no Windows e no macOS e precisa de:
 
 - Python 3.11 x64;
-- PowerShell 7 para o instalador;
+- PowerShell 7 para o instalador no Windows (no macOS, `scripts/install.sh`);
 - FFmpeg e FFprobe locais;
 - `faster-whisper` e CTranslate2 instalados pelo `requirements.lock`;
 - pelo menos um modelo Whisper local completo, `tiny`, `base` ou `small`;
-- encoders `libx264` e `aac` para gerar vídeo.
+- encoders `libx264` e `aac` e filtros `drawtext` e `zscale` para gerar vídeo.
 
 CUDA é opcional. CPU é o caminho padrão. `gitleaks` e `pip-audit` são usados nos
 gates de segurança do repositório, não são necessários para a edição em si.
@@ -58,6 +58,17 @@ pwsh -NoProfile -File scripts/install.ps1 `
 
 CUDA só deve ser instalada quando houver um instalador local compatível e uma
 necessidade real de usar GPU. Depois, confira o runtime com `-Verify`.
+
+## macOS
+
+O instalador é `scripts/install.sh`, com os mesmos modos (`--install`, `--install-ffmpeg`,
+`--install-models`, `--verify`). Python 3.11 pode vir do `uv` (`uv python install 3.11`,
+passado em `--python-path`). O `ffmpeg` padrão do Homebrew não tem `drawtext` nem `zscale`:
+use `ffmpeg-full` e copie-o para `.tools/ffmpeg` com `--install-ffmpeg`, apontando para a
+pasta `bin` dele no Cellar. A suíte de testes usa o `ffmpeg` do PATH: ponha
+`/opt/homebrew/opt/ffmpeg-full/bin` antes do Homebrew (é keg-only). Repositório e trabalhos não devem ficar em pasta sincronizada
+pelo iCloud Drive (Mesa e Documentos), que cria um segundo link físico nos arquivos e faz o
+editor recusar o cache da revisão.
 
 ## Verificar antes do primeiro trabalho
 

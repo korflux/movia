@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import contextmanager
 import shutil
 import subprocess
@@ -162,7 +163,7 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(data["render"]["filter_transport"], "file")
         self.assertEqual(data["render"]["preview_max_dimension"], 720)
         self.assertEqual(data["render"]["full_default_max_width"], 1_920)
-        self.assertEqual(data["render"]["max_command_characters"], 32_767)
+        self.assertEqual(data["render"]["max_command_characters"], editor_dependencies.max_command_characters())
         self.assertEqual(data["transcription"]["word_drift_tolerance_seconds"], 0.5)
         self.assertEqual(
             data["transcription"]["counters"],
@@ -170,7 +171,7 @@ class CapabilitiesTests(unittest.TestCase):
         )
         self.assertEqual(data["fonts"]["renderer"], "fontfile")
         self.assertEqual(data["limits"]["max_full_width_default"], 1_920)
-        self.assertEqual(data["limits"]["max_command_characters"], 32_767)
+        self.assertEqual(data["limits"]["max_command_characters"], editor_dependencies.max_command_characters())
         self.assertEqual(data["formats"]["image"], ["png", "jpg", "jpeg", "webp"])
         self.assertEqual(data["limits"]["max_layers"], 1_000)
         self.assertEqual(data["limits"]["max_cuts"], 999)
@@ -1113,6 +1114,8 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(ui_instance.PRESENCE_PREFIX, "Local\\editor-ui-")
         self.assertEqual(presence["released"], "when_the_process_ends")
         self.assertIs(presence["opens_nothing_in_the_workdir"], True)
+        self.assertEqual((presence["posix"]["mechanism"], presence["posix"]["data"], presence["posix"]["released"]),
+                         ("flock_on_private_user_file", "same_file_read_only_while_locked", "when_the_process_ends"))
         # Phase 10, passo 5b (E9): `ui stop` e `ui start` também consultam a posse; o mapeamento leva pid, porta e identidade, sem o token.
         self.assertEqual(presence["consulted_by"], ["ui start", "ui stop", "ui clean"])
         data_mapping = presence["data"]
@@ -1419,6 +1422,12 @@ class CapabilitiesTests(unittest.TestCase):
                 "missing": ["libx264"],
                 "reason": "libx264 ausente",
             },
+            "filters": {
+                "status": "available",
+                "available": ["drawtext", "zscale"],
+                "missing": [],
+                "reason": "fixture",
+            },
         }
         with workspace_tempdir() as root:
             with patch(
@@ -1431,6 +1440,38 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(data["operations"]["render_full"]["status"], "unsupported")
         self.assertEqual(data["operations"]["proxy_build"]["status"], "unsupported")
         self.assertEqual(data["render"]["proxy"]["status"], "unsupported")
+
+    def test_render_capabilities_require_the_external_filters(self) -> None:
+        """Build sem drawtext e zscale (como o `ffmpeg` do Homebrew) marca o render como não suportado."""
+
+        ffmpeg = {
+            "status": "available",
+            "version": "fixture",
+            "tools": {
+                "ffmpeg": {"status": "available", "path": "ffmpeg", "version": "fixture"},
+                "ffprobe": {"status": "available", "path": "ffprobe", "version": "fixture"},
+            },
+            "encoders": {"status": "available", "available": ["libx264", "aac"], "missing": [], "reason": "fixture"},
+            "filters": {"status": "unsupported", "available": [], "missing": ["drawtext", "zscale"], "reason": "fixture"},
+        }
+        with workspace_tempdir() as root:
+            with patch("editor.capabilities.dependencies.detect_ffmpeg", return_value=ffmpeg):
+                data = collect_capabilities(root)
+
+        self.assertEqual(data["operations"]["render_preview"]["status"], "unsupported")
+        self.assertEqual(data["operations"]["render_full"]["status"], "unsupported")
+        self.assertIn("drawtext", data["operations"]["render_full"]["requires"])
+        self.assertEqual(data["operations"]["proxy_build"]["status"], "available")
+
+    def test_filter_probe_parses_ffmpeg_filter_listing(self) -> None:
+        """A sondagem lê o nome na segunda coluna de `ffmpeg -filters` e lista o que falta."""
+
+        listing = " T.. = Timeline support\n ------\n T. drawtext          V->V       Draw text.\n .S lut3d             V->V       LUT.\n"
+        with patch("editor.dependencies.run_local_probe", return_value={"returncode": 0, "output": listing}):
+            result = editor_dependencies.probe_ffmpeg_filters(Path("ffmpeg"))
+        self.assertEqual(result["status"], "unsupported")
+        self.assertEqual(result["available"], ["drawtext"])
+        self.assertEqual(result["missing"], ["zscale"])
 
     def test_proxy_build_requires_only_the_video_encoder(self) -> None:
         """Confirma que `proxy build` segue disponível sem AAC, pois copia o áudio da fonte."""
@@ -1447,6 +1488,12 @@ class CapabilitiesTests(unittest.TestCase):
                 "available": ["libx264"],
                 "missing": ["aac"],
                 "reason": "aac ausente",
+            },
+            "filters": {
+                "status": "available",
+                "available": ["drawtext", "zscale"],
+                "missing": [],
+                "reason": "fixture",
             },
         }
         with workspace_tempdir() as root:
@@ -1656,7 +1703,7 @@ class CapabilitiesTests(unittest.TestCase):
 
 
     def test_filter_flag_and_ceiling_follow_host(self) -> None:
-        """Confirma que Windows usa -/filter_complex com 32767 e demais usam -filter_complex com limite do sistema."""
+        """Confirma -/filter_complex em todo sistema, com teto 32767 no Windows e o limite do sistema nos demais."""
 
         with patch("editor.dependencies.is_windows", return_value=True):
             self.assertEqual(editor_dependencies.ffmpeg_filter_option(), "-/filter_complex")
@@ -1672,11 +1719,11 @@ class CapabilitiesTests(unittest.TestCase):
             patch("editor.dependencies.is_windows", return_value=False),
             patch("editor.dependencies.os.sysconf", return_value=262_144, create=True),
         ):
-            self.assertEqual(editor_dependencies.ffmpeg_filter_option(), "-filter_complex")
+            self.assertEqual(editor_dependencies.ffmpeg_filter_option(), "-/filter_complex")
             self.assertEqual(editor_dependencies.max_command_characters(), 262_144)
             with workspace_tempdir() as root:
                 data = collect_capabilities(root)
-            self.assertEqual(data["render"]["filter_option"], "-filter_complex")
+            self.assertEqual(data["render"]["filter_option"], "-/filter_complex")
             self.assertEqual(data["render"]["max_command_characters"], 262_144)
             self.assertEqual(data["limits"]["max_command_characters"], 262_144)
 
@@ -1734,6 +1781,39 @@ class CapabilitiesTests(unittest.TestCase):
             assert resolved is not None
             self.assertEqual(resolved.name, "ffmpeg")
             self.assertNotEqual(resolved.suffix, ".exe")
+
+    @unittest.skipIf(os.name == "nt", "link simbólico sem privilégio exige POSIX")
+    def test_path_symlink_resolves_to_regular_target_but_bundle_link_is_rejected(self) -> None:
+        """O PATH aceita link (padrão do Homebrew) e devolve o destino; o bundle `.tools` continua sem link."""
+
+        with workspace_tempdir() as root:
+            real = root / "cellar" / "ffmpeg"
+            real.parent.mkdir()
+            real.write_bytes(b"fixture")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "ffmpeg").symlink_to(real)
+            (bin_dir / "broken").symlink_to(root / "missing")
+            (bin_dir / "folder").symlink_to(root / "cellar")
+            bundle = root / ".tools" / "ffmpeg"
+            bundle.mkdir(parents=True)
+            (bundle / "ffmpeg").symlink_to(real)
+            with (
+                patch("editor.dependencies.is_windows", return_value=False),
+                patch("editor.dependencies._package_root", return_value=root),
+                patch("editor.dependencies.Path.cwd", return_value=root),
+                patch("editor.dependencies.shutil.which", side_effect=lambda name: str(bin_dir / name)),
+            ):
+                self.assertEqual(editor_dependencies.resolve_executable("ffmpeg"), real.resolve())
+                self.assertIsNone(editor_dependencies.resolve_executable("broken"))
+                self.assertIsNone(editor_dependencies.resolve_executable("folder"))
+            with (
+                patch("editor.dependencies.is_windows", return_value=False),
+                patch("editor.dependencies._package_root", return_value=root),
+                patch("editor.dependencies.Path.cwd", return_value=root),
+                patch("editor.dependencies.shutil.which", return_value=None),
+            ):
+                self.assertIsNone(editor_dependencies.resolve_executable("ffmpeg"))
 
 
 if __name__ == "__main__":

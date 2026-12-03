@@ -25,12 +25,22 @@ import unittest
 from typing import Callable
 
 from editor import dependencies
+from editor.render.ffmpeg_graph import _escape_filter_value
 from tests.support import require_fixtures, require_tools
 
 
-FONT_PATH = Path("C:/Windows/Fonts/arialbd.ttf")
-# Mesma escapada de `_escape_filter_value` para o caminho com `:` do Windows dentro de um valor entre aspas.
-FONT_OPTION = "C\\:/Windows/Fonts/arialbd.ttf"
+def _bold_font_path() -> Path:
+    """Arial Bold do sistema, achada como o editor acha (registro no Windows, fontconfig nos demais); sem ela, o caminho
+    padrão do Windows, que `require_fixtures` aponta como ausente."""
+
+    from editor.plan.validation import _resolve_font_file
+
+    return _resolve_font_file("Arial Bold") or Path("C:/Windows/Fonts/arialbd.ttf")
+
+
+FONT_PATH = _bold_font_path()
+# Mesma escapada do grafo (`_escape_filter_value`): o `:` do Windows e qualquer separador dentro de um valor entre aspas.
+FONT_OPTION = _escape_filter_value(FONT_PATH.as_posix())
 WIDTH, HEIGHT = 300, 100
 GRAY = (128, 128, 128, 255)
 Pixel = tuple[int, int, int, int]

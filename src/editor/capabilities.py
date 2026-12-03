@@ -630,6 +630,16 @@ def _ui_capabilities(status: str, requires: list[str]) -> dict[str, Any]:
                 "released": "when_the_process_ends",
                 "opens_nothing_in_the_workdir": True,
                 "consulted_by": ["ui start", "ui stop", "ui clean"],
+                # Fora do Windows (2.26.0+): o mesmo contrato por `flock` exclusivo num arquivo de mesmo nome na pasta privada
+                # do usuário (`instance.posix_lock_directory`), fora do trabalho; o arquivo carrega também o registro.
+                "posix": {
+                    "mechanism": "flock_on_private_user_file",
+                    "directory": "<system tmp>/editor-ui-<uid>, mode 0700",
+                    "identity": "device_and_inode",
+                    "data": "same_file_read_only_while_locked",
+                    "released": "when_the_process_ends",
+                    "opens_nothing_in_the_workdir": True,
+                },
                 "data": {
                     "mechanism": "named_file_mapping",
                     "name": f"{PRESENCE_PREFIX}<sha256 of the workdir identity, {PRESENCE_HEX_CHARS} hex>{PRESENCE_DATA_SUFFIX}",
@@ -947,8 +957,8 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
     # O inventário precisa refletir o contrato v2 e os comandos reais, mas sem
     # declarar como disponíveis operações que dependem de componentes ausentes.
     ffprobe_status = ffmpeg["tools"]["ffprobe"]["status"]
-    render_status = _combine_statuses(ffmpeg["status"], ffmpeg["encoders"]["status"])
-    render_requires = ["ffmpeg", "ffprobe", *dependencies.RENDER_ENCODERS]
+    render_status = _combine_statuses(ffmpeg["status"], ffmpeg["encoders"]["status"], ffmpeg["filters"]["status"])
+    render_requires = ["ffmpeg", "ffprobe", *dependencies.RENDER_ENCODERS, *dependencies.RENDER_FILTERS]
     max_cut_boundaries = max(0, MAX_SEGMENTS - 1)
 
     # `proxy build` só codifica vídeo (o áudio é copiado), então exige libx264 e não o AAC dos renders.

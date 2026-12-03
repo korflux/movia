@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from uuid import uuid4
 
-from tests.support import remove_tree, require_dependency
+from tests.support import make_directory_link, remove_tree, require_dependency
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,9 +31,15 @@ class InstallationContractTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Localiza o PowerShell 7 exigido pelo instalador antes de executar os cenários."""
+        """Localiza o PowerShell 7: exigido no Windows; fora dele, só os cenários do `install.ps1` o pedem (`require_powershell`)."""
         cls.pwsh = shutil.which("pwsh")
-        require_dependency(cls.pwsh, "pwsh 7")
+        if sys.platform == "win32":
+            require_dependency(cls.pwsh, "pwsh 7")
+
+    def require_powershell(self) -> None:
+        """Cenário do `install.ps1`: pula por plataforma fora do Windows sem PowerShell 7 (o instalador de lá é o `install.sh`)."""
+        if self.pwsh is None:
+            self.skipTest("install.ps1 é o instalador do Windows; no macOS e no Linux vale o install.sh")
 
     def run_installer(
         self, *arguments: str, extra_env: dict[str, str] | None = None
@@ -42,6 +48,7 @@ class InstallationContractTests(unittest.TestCase):
         # Decodificação tolerante: o host Windows pode emitir bytes fora do UTF-8
         # (página de código do console), o que quebrava a thread de leitura com
         # UnicodeDecodeError; errors="replace" preserva as asserções ASCII.
+        self.require_powershell()
         return subprocess.run(
             [self.pwsh, "-NoProfile", "-File", str(SCRIPT), *arguments],
             cwd=ROOT,
@@ -129,6 +136,13 @@ class InstallationContractTests(unittest.TestCase):
     def workspace_tempdir(self) -> Iterator[Path]:
         """Cria um diretório temporário pelo PowerShell para respeitar a ACL do host gerenciado."""
         temporary_path = ROOT / f"tmp-installation-{uuid4().hex}"
+        if sys.platform != "win32":
+            temporary_path.mkdir()
+            try:
+                yield temporary_path
+            finally:
+                remove_tree(temporary_path)
+            return
         quoted_path = "'" + str(temporary_path).replace("'", "''") + "'"
         # Mesma tolerância do run_installer: comandos auxiliares também herdam a
         # página de código do host e não podem falhar a decodificação.
@@ -213,14 +227,8 @@ class InstallationContractTests(unittest.TestCase):
         return {"USERPROFILE": str(home), "HOME": home.as_posix(), "MSYS": "winsymlinks:nativestrict"}
 
     def make_foreign_junction(self, link: Path, target: Path) -> None:
-        """Junção para uma pasta que não é a skill do repositório, criada pelo PowerShell."""
-        quoted_link = "'" + str(link).replace("'", "''") + "'"
-        quoted_target = "'" + str(target).replace("'", "''") + "'"
-        create = subprocess.run(
-            [self.pwsh, "-NoProfile", "-Command",
-             f"New-Item -ItemType Junction -Path {quoted_link} -Target {quoted_target} | Out-Null"],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-        )
+        """Link para uma pasta que não é a skill do repositório: junção no Windows, symlink nos demais."""
+        create = make_directory_link(link, target, check=False)
         self.assertEqual(create.returncode, 0, create.stdout + create.stderr)
 
     def occupy_skill_destination(self, home: Path, case: str, destination: Path) -> str:
@@ -375,6 +383,7 @@ class InstallationContractTests(unittest.TestCase):
 
     def test_install_rejects_incompatible_python_before_creating_venv(self) -> None:
         """Confirma que Install não cria um ambiente quando o Python não é 3.11 x64."""
+        self.require_powershell()
         # Usa o launcher do Windows, cujo interpretador padrão é 3.13 neste host, para
         # manter o teste incompatível mesmo quando a suíte roda no Python 3.11 válido.
         incompatible_python = shutil.which("py")
@@ -417,6 +426,7 @@ class InstallationContractTests(unittest.TestCase):
 
     def test_install_models_rejects_reparse_ancestor_before_writing(self) -> None:
         """Confirma que uma junction ancestral não consegue redirecionar a instalação de modelos."""
+        self.require_powershell()
         with self.workspace_tempdir() as temporary_path:
             source = temporary_path / "source"
             model = source / "base"
@@ -590,6 +600,7 @@ class InstallationContractTests(unittest.TestCase):
 
     def test_platform_lock_selection_uses_windows_and_macos_locks(self) -> None:
         """Confirma que a seleção por plataforma usa requirements.lock no Windows e macos.lock fora dele."""
+        self.require_powershell()
         script_text = SCRIPT.read_text(encoding="utf-8")
         self.assertIn("Get-PlatformLockName", script_text)
         self.assertIn("requirements.macos.lock", script_text)

@@ -23,7 +23,7 @@ from unittest.mock import patch
 from editor import dependencies
 from editor.cli import export_captions
 from editor.contracts import CliError
-from tests.support import require_dependency, require_tools
+from tests.support import make_directory_link, remove_directory_link, require_dependency, require_tools
 from tests.test_captions_plan import caption, segment
 from tests.test_preview_render import run_module, workspace_tempdir
 
@@ -282,8 +282,8 @@ class CaptionsExportCliTests(unittest.TestCase):
         elsewhere = self.root / f"elsewhere-{self.counter}"
         elsewhere.mkdir()
         link = link_case / "captions.srt"
-        created = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(elsewhere)], capture_output=True, check=False)
-        require_dependency(created.returncode == 0, "junction de prova (mklink /J)")
+        created = make_directory_link(link, elsewhere, check=False)
+        require_dependency(created.returncode == 0, "link de diretório de prova (junction ou symlink)")
         try:
             code, payload = self.export(link_case, "srt")
             self.assertEqual(code, 5, payload)
@@ -291,7 +291,7 @@ class CaptionsExportCliTests(unittest.TestCase):
             self.assertEqual(list(elsewhere.iterdir()), [])
             self.assertTrue(os.path.lexists(link))
         finally:
-            os.rmdir(link)  # remove só a junção, nunca o alvo
+            remove_directory_link(link)  # remove só a junção, nunca o alvo
 
     def test_a22_missing_or_unknown_format_is_argument_invalid_and_writes_nothing(self) -> None:
         """A22: `--format` ausente, desconhecido ou em outra caixa dá `ARGUMENT_INVALID` (exit 2) sem gravar."""

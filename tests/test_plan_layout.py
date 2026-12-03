@@ -26,7 +26,7 @@ from editor.workdir import (
     relative_artifact_path,
     resolve_plan,
 )
-from tests.support import remove_tree
+from tests.support import make_directory_link, remove_directory_link, remove_tree
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +56,7 @@ def make_plan(workdir: Path, name: str) -> Path:
 def make_junction(link: Path, target: Path) -> None:
     """Cria uma junction do Windows (reparse point) sem shell intermediário."""
 
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    make_directory_link(link, target)
 
 
 def snapshot(workdir: Path) -> list[str]:
@@ -193,7 +193,7 @@ class ResolvePlanTests(unittest.TestCase):
                 self.assertEqual(raised.exception.exit_code, EXIT_CODES["STATE"])
                 self.assertNotIn(str(workdir), raised.exception.message)
             finally:
-                os.rmdir(workdir / "plans")
+                remove_directory_link(workdir / "plans")
 
     def test_junction_as_plan_directory_is_refused(self) -> None:
         """`plans/<nome>` linkado nunca é seguido: `WORKDIR_INVALID` (exit 5)."""
@@ -210,7 +210,7 @@ class ResolvePlanTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, "WORKDIR_INVALID")
                 self.assertEqual(raised.exception.exit_code, EXIT_CODES["STATE"])
             finally:
-                os.rmdir(workdir / "plans" / "a")
+                remove_directory_link(workdir / "plans" / "a")
 
 
 class ListPlanNamesTests(unittest.TestCase):
@@ -278,7 +278,7 @@ class ListPlanNamesTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, "WORKDIR_INVALID")
                 self.assertEqual(raised.exception.exit_code, EXIT_CODES["STATE"])
             finally:
-                os.rmdir(workdir / "plans")
+                remove_directory_link(workdir / "plans")
 
     def test_junction_as_plan_entry_is_refused(self) -> None:
         """Uma entrada de `plans/` linkada recusa a listagem inteira, qualquer que seja o nome dela."""
@@ -293,7 +293,7 @@ class ListPlanNamesTests(unittest.TestCase):
                     list_plan_names(workdir)
                 self.assertEqual(raised.exception.code, "WORKDIR_INVALID")
             finally:
-                os.rmdir(workdir / "plans" / "Linkada")
+                remove_directory_link(workdir / "plans" / "Linkada")
 
 
 class PlanLayoutTests(unittest.TestCase):

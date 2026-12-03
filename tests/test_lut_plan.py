@@ -31,7 +31,7 @@ from editor.contracts import CliError
 from editor.plan.lut import CubeError, validate_cube_bytes
 from editor.plan.schema import CUBE_MAX_BYTES
 from editor.plan.validation import color_active, load_validated_plan, validate_plan
-from tests.support import remove_tree, require_dependency, require_fixtures, require_tools
+from tests.support import make_directory_link, remove_directory_link, remove_tree, require_dependency, require_fixtures, require_tools
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = PROJECT_ROOT / "tests" / "fixtures" / "workflow"
@@ -224,13 +224,12 @@ class CubeFileRefusalTests(LutPlanCase):
 
         (self.outside / "x.cube").write_text(cube_text(2), encoding="ascii")
         link = self.workdir / "luts-link"
-        created = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.outside)],
-                                 capture_output=True, check=False)
-        require_dependency(created.returncode == 0, "junction de prova (mklink /J)")
+        created = make_directory_link(link, self.outside, check=False)
+        require_dependency(created.returncode == 0, "link de diretório de prova (junction ou symlink)")
         try:
             self.refuse_both("luts-link/x.cube", "luts-link")
         finally:
-            os.rmdir(link)
+            remove_directory_link(link)
 
     def test_a7_symlink_to_a_file_is_refused(self) -> None:
         target = self.outside / "y.cube"

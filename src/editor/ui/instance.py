@@ -46,9 +46,12 @@ ponytail: servidor com a posse mantida que não responde ao `probe` (travado, ou
 encerrado, e um servidor de versão anterior à 2.2.1 (só o mutex, sem o mapeamento) não pode ser achado sem o registro: nos dois
 casos `ui stop` e `ui start` recusam sem tocar em nada; liberar à mão pelo pid ou esperar os 2 h de inatividade, e aceitar
 encerrar por pid sem prova se esse travamento ocorrer de verdade.
-ponytail: a posse só existe no Windows e vale dentro de uma sessão de login (espaço de nomes `Local`): fora do Windows, ou com
-`ui clean`, `ui stop` ou `ui start` rodados de outra sessão, só valem registro e sonda; usar `flock` num arquivo de `.tmp`
-(fora do Windows) e o espaço de nomes `Global` se isso passar a ocorrer.
+Fora do Windows (macOS e Linux), a posse é um arquivo por trabalho, com o mesmo nome do mutex, na pasta privada do usuário
+(`posix_lock_directory`, fora do trabalho): o servidor mantém `flock` exclusivo nele até morrer, e o mesmo arquivo carrega o
+registro que no Windows vai no mapeamento. O kernel solta a trava em qualquer morte, inclusive no `SIGKILL` do `stop`, e o
+descritor é `O_CLOEXEC`, então nenhum FFmpeg filho a herda.
+ponytail: no Windows a posse vale dentro de uma sessão de login (espaço de nomes `Local`): com `ui clean`, `ui stop` ou
+`ui start` rodados de outra sessão, só valem registro e sonda; usar o espaço de nomes `Global` se isso passar a ocorrer.
 ponytail: a identidade do diretório muda se a pasta é movida para outro volume (copiar e apagar tem outro índice, e outro
 volume, outro número de série): o servidor segue vivo com a posse do nome antigo, e a limpeza, o `stop` e o `start` pelo caminho
 novo só confiam em registro e sonda; renomear ou mover dentro do mesmo volume é coberto. Volume que não fornece índice de arquivo (`st_ino` zero)
@@ -84,6 +87,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -336,6 +340,55 @@ def _kernel32() -> Any:
     return kernel32
 
 
+def posix_lock_directory() -> Path:
+    """Pasta privada do usuário que guarda a posse do servidor e as travas nomeadas fora do Windows.
+
+    Equivale ao espaço de nomes `Local` do Windows: fica fora do trabalho (renomear a pasta do trabalho com a interface aberta
+    continua possível) e é só do usuário. É `<tmp do sistema>/editor-ui-<uid>` (no macOS o tmp já é por usuário), criada com
+    0700; se existir como link, com outro dono ou aberta a outros, levanta `OSError` em vez de confiar nela.
+    """
+
+    base = Path(tempfile.gettempdir()) / f"editor-ui-{os.getuid()}"
+    try:
+        os.mkdir(base, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(base)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OSError("pasta de travas da interface não é privada do usuário")
+    return base
+
+
+def open_posix_lock_file(name: str, *, create: bool) -> int:
+    """Abre o arquivo da trava nomeada `name` (nome de objeto do Windows, sem o prefixo de espaço de nomes) fora do Windows.
+
+    Devolve o descritor (`O_CLOEXEC`: nenhum FFmpeg filho o herda, então a trava não sobrevive ao servidor), sem seguir link e só
+    se for arquivo regular do usuário. `FileNotFoundError` quando não existe e `create` é falso; `OSError` nos demais casos.
+    """
+
+    path = posix_lock_directory() / (name.rsplit("\\", 1)[-1] + ".lock")
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    descriptor = os.open(path, flags, 0o600)
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        os.close(descriptor)
+        raise OSError("arquivo de trava da interface inválido")
+    return descriptor
+
+
+def _posix_lock_is_held(descriptor: int) -> bool:
+    """Se outro descritor segura `flock` exclusivo no arquivo: tenta o compartilhado sem esperar e o solta se conseguiu."""
+
+    import fcntl
+
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    return False
+
+
 def presence_data_name(root: Path) -> str:
     """Nome do mapeamento que carrega pid, porta e identidade do servidor: o do mutex da posse mais `PRESENCE_DATA_SUFFIX`.
 
@@ -351,10 +404,12 @@ def _hold_presence(root: Path) -> None:
 
     Só a existência do objeto importa (ninguém espera por ele). O identificador fica em memória, então só a morte do processo,
     ou `_release_presence`, o destrói. Se o objeto já existe (outro servidor do mesmo trabalho iniciado fora do `ui start`),
-    este segue sem ele: o primeiro já basta para o `ui clean` recusar. Fora do Windows não há posse (ver o ponytail do módulo).
+    este segue sem ele: o primeiro já basta para o `ui clean` recusar. Fora do Windows a posse é `flock` exclusivo no arquivo
+    de mesmo nome em `posix_lock_directory`, que o kernel solta em qualquer morte do processo.
     """
 
     if not is_windows():
+        _hold_posix_presence(root)
         return
     import ctypes
 
@@ -404,10 +459,12 @@ def _hold_presence_data(root: Path, instance: Instance) -> None:
     """O servidor publica, no mapeamento nomeado, o pid, a porta e a identidade dele (sem o token) e o mantém até o processo acabar.
 
     É o que `ui stop` e `ui start` leem para achar o servidor vivo sem o registro (`read_presence`). Como o mutex, só a morte do
-    processo, ou `_release_presence`, o destrói: nunca sobra o dado de um servidor morto. Fora do Windows não há posse.
+    processo, ou `_release_presence`, o destrói: nunca sobra o dado de um servidor morto. Fora do Windows o registro vai para o
+    próprio arquivo da posse, e `read_presence` só o lê enquanto a trava está tomada.
     """
 
     if not is_windows():
+        _write_posix_presence_data(root, instance)
         return
     try:
         name = presence_data_name(root)
@@ -426,11 +483,16 @@ def _hold_presence_data(root: Path, instance: Instance) -> None:
 def _release_presence(root: Path) -> None:
     """Fecha o mutex e o mapeamento tomados por este processo (o servidor que sai); sem posse, não faz nada."""
 
-    if not is_windows() or not _presence_handles:
+    if not _presence_handles:
         return
     try:
         names = (presence_name(root), presence_data_name(root))
     except OSError:
+        return
+    if not is_windows():
+        descriptors = {_presence_handles.pop(name) for name in names if name in _presence_handles}
+        for descriptor in descriptors:
+            os.close(descriptor)
         return
     for name in names:
         handle = _presence_handles.pop(name, None)
@@ -443,11 +505,23 @@ def server_presence_held(root: Path) -> bool:
 
     Tenta abrir os objetos existentes: abriu algum, há servidor; nenhum existe (`ERROR_FILE_NOT_FOUND` nos dois), não há. Qualquer
     outro erro (acesso negado a um objeto de outra conta, nome de outro tipo) e um diretório que não se consegue identificar
-    não provam a ausência e valem como posse mantida. Fora do Windows não há posse e a resposta é sempre falsa.
+    não provam a ausência e valem como posse mantida. Fora do Windows, a posse é o `flock` exclusivo do arquivo da posse: arquivo
+    ausente ou sem trava não é posse; qualquer outro erro vale como posse mantida, pelo mesmo motivo.
     """
 
     if not is_windows():
-        return False
+        try:
+            descriptor = open_posix_lock_file(presence_name(root), create=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        try:
+            return _posix_lock_is_held(descriptor)
+        except OSError:
+            return True
+        finally:
+            os.close(descriptor)
     import ctypes
 
     try:
@@ -473,11 +547,12 @@ def read_presence(root: Path) -> Presence | None:
 
     Abre o objeto só para leitura e o fecha em seguida. Nunca é prova: o mapeamento pode ser de outro programa ou estar
     corrompido, e quem o usa precisa de `probe` antes de agir. Marca, tamanho dos campos e faixa de pid e porta são conferidos;
-    ausente e ilegível dão o mesmo `None`, e `server_presence_held` distingue os dois. Fora do Windows não há posse.
+    ausente e ilegível dão o mesmo `None`, e `server_presence_held` distingue os dois. Fora do Windows, lê o arquivo da posse
+    só enquanto a trava dele está tomada: arquivo de servidor morto nunca é lido.
     """
 
     if not is_windows():
-        return None
+        return _read_posix_presence(root)
     try:
         name = presence_data_name(root)
     except OSError:
@@ -498,6 +573,72 @@ def read_presence(root: Path) -> Presence | None:
             kernel32.UnmapViewOfFile(view)
     finally:
         kernel32.CloseHandle(handle)
+    magic, pid, port, identity = _PRESENCE_RECORD.unpack(raw)
+    if magic != _PRESENCE_MAGIC or pid <= 0 or not 0 < port < 65536:
+        return None
+    return Presence(pid=pid, port=port, instance_id=identity.hex())
+
+
+def _hold_posix_presence(root: Path) -> None:
+    """Fora do Windows: o servidor toma `flock` exclusivo no arquivo da posse e mantém o descritor até o processo acabar."""
+
+    import fcntl
+
+    try:
+        name = presence_name(root)
+    except OSError:
+        return
+    if name in _presence_handles:
+        return
+    try:
+        descriptor = open_posix_lock_file(name, create=True)
+    except OSError:
+        return
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # Outro servidor do mesmo trabalho já é o dono: como no Windows, este segue sem a posse.
+        os.close(descriptor)
+        return
+    _presence_handles[name] = descriptor
+
+
+def _write_posix_presence_data(root: Path, instance: Instance) -> None:
+    """Fora do Windows: grava pid, porta e identidade (sem token) no arquivo da posse que este processo segura."""
+
+    try:
+        name, data_name = presence_name(root), presence_data_name(root)
+    except OSError:
+        return
+    descriptor = _presence_handles.get(name)
+    if descriptor is None or data_name in _presence_handles:
+        return
+    record = _PRESENCE_RECORD.pack(_PRESENCE_MAGIC, instance.pid, instance.port, bytes.fromhex(instance.instance_id))
+    try:
+        os.ftruncate(descriptor, 0)
+        os.pwrite(descriptor, record, 0)
+    except OSError:
+        return
+    _presence_handles[data_name] = descriptor
+
+
+def _read_posix_presence(root: Path) -> Presence | None:
+    """Fora do Windows: o registro do arquivo da posse, só se a trava está tomada por um servidor vivo."""
+
+    try:
+        descriptor = open_posix_lock_file(presence_name(root), create=False)
+    except OSError:
+        return None
+    try:
+        if not _posix_lock_is_held(descriptor):
+            return None
+        raw = os.pread(descriptor, _PRESENCE_RECORD.size, 0)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if len(raw) != _PRESENCE_RECORD.size:
+        return None
     magic, pid, port, identity = _PRESENCE_RECORD.unpack(raw)
     if magic != _PRESENCE_MAGIC or pid <= 0 or not 0 < port < 65536:
         return None
@@ -591,8 +732,10 @@ def probe(instance: Instance | Presence) -> bool:
 def terminate_tree(pid: int) -> None:
     """Encerra o processo do servidor e os FFmpeg filhos dele, à força.
 
-    Windows: `taskkill /T /F` pelo caminho do sistema (sem depender do PATH). Fora dele, o servidor foi
-    criado em sessão própria, então o grupo inteiro recebe `SIGKILL`.
+    Windows: `taskkill /T /F` pelo caminho do sistema (sem depender do PATH). Fora dele, o servidor criado por `ui start`
+    tem sessão própria e é líder do grupo, então o grupo inteiro recebe `SIGKILL`; um servidor iniciado direto por
+    `python -m editor.ui.server` não é líder (o `killpg` falharia em silêncio), e aí a árvore é lida do `ps` e cada
+    descendente, e por último o próprio processo, recebe `SIGKILL`.
     """
 
     if is_windows():
@@ -610,9 +753,39 @@ def terminate_tree(pid: int) -> None:
             pass
         return
     try:
-        os.killpg(pid, signal.SIGKILL)
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)
+            return
     except OSError:
-        pass
+        return
+    for victim in (*_posix_descendants(pid), pid):
+        try:
+            os.kill(victim, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _posix_descendants(pid: int) -> list[int]:
+    """Descendentes de `pid` (filhos antes dos netos) pela tabela do `ps`, sem shell; tabela ilegível dá lista vazia."""
+
+    try:
+        result = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=False,
+                                shell=False, timeout=STOP_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children: dict[int, list[int]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    found: list[int] = []
+    pending = list(children.get(pid, []))
+    while pending:
+        current = pending.pop(0)
+        if current not in found and current != pid:
+            found.append(current)
+            pending.extend(children.get(current, []))
+    return found
 
 
 def _remove_leftover_filter_scripts(root: Path) -> None:

@@ -22,7 +22,7 @@ from uuid import uuid4
 from editor.contracts import CliError
 from editor.plan.validation import read_workdir_plans
 from editor.workdir import MAX_PLANS
-from tests.support import remove_tree
+from tests.support import make_directory_link, remove_directory_link, remove_tree
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -104,7 +104,7 @@ def add_ghost_plan(workdir: Path, name: str, *paths: str) -> None:
 def make_junction(link: Path, target: Path) -> None:
     """Cria uma junction do Windows (reparse point) sem shell intermediário."""
 
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    make_directory_link(link, target)
 
 
 class SourceIdConflictTests(unittest.TestCase):
@@ -386,7 +386,7 @@ class PlansFolderRefusalTests(unittest.TestCase):
                 self.assert_workdir_invalid(workdir, "a")
                 self.assert_invalid_root_plan_does_not_mask(workdir, "a")
             finally:
-                os.rmdir(workdir / "plans")
+                remove_directory_link(workdir / "plans")
 
     def test_a5_junction_as_plan_folder_is_refused_with_and_without_plan(self) -> None:
         """`plans/<nome>` é junction: recusa também sem `--plan`, na varredura de `plans/`."""
@@ -402,7 +402,7 @@ class PlansFolderRefusalTests(unittest.TestCase):
                 self.assert_workdir_invalid(workdir, "a")
                 self.assert_invalid_root_plan_does_not_mask(workdir, "a")
             finally:
-                os.rmdir(workdir / "plans" / "a")
+                remove_directory_link(workdir / "plans" / "a")
 
     def test_a6_more_than_the_limit_of_plans_is_refused_with_and_without_plan(self) -> None:
         """`plans/` com 101 planos: `WORKDIR_INVALID` sem gravar; com exatamente 100 o comando segue."""

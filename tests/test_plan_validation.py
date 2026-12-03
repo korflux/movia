@@ -115,6 +115,24 @@ def fake_long_video_source(
     )
 
 
+class _WindowsSys:
+    """`sys` visto só por `plan.validation` como Windows; o resto do processo segue no sistema real.
+
+    Trocar `sys.platform` global também levaria `dependencies` a procurar `ffprobe.exe` fora do Windows.
+    """
+
+    platform = "win32"
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(sys, name)
+
+
+def simulate_windows_fonts():
+    """Faz a resolução de fontes de `plan.validation` seguir o ramo do Windows (registro e pastas de fontes)."""
+
+    return patch.object(plan_validation, "sys", _WindowsSys())
+
+
 class FakeRegistryKey:
     """Representa uma chave de registro somente para provar a leitura das entradas de fonte."""
 
@@ -237,7 +255,7 @@ class PlanValidationTests(unittest.TestCase):
                     "SystemRoot": str(workdir / "Windows"),
                     "LOCALAPPDATA": str(workdir / "LocalAppData"),
                 },
-            ), patch.object(plan_validation.sys, "platform", "win32"):
+            ), simulate_windows_fonts():
                 for hive, registered_file, expected_path in cases:
                     with self.subTest(hive=hive):
                         registry = FakeWinreg({
@@ -279,7 +297,7 @@ class PlanValidationTests(unittest.TestCase):
                     })
                     patches = [
                         patch.object(plan_validation, "winreg", registry),
-                        patch.object(plan_validation.sys, "platform", "win32"),
+                        simulate_windows_fonts(),
                         patch.dict(
                             os.environ,
                             {
@@ -313,6 +331,35 @@ class PlanValidationTests(unittest.TestCase):
                         self.assertEqual(raised.exception.code, "PLAN_INVALID")
                         inspect.assert_not_called()
 
+    def test_fontconfig_tries_family_style_split_and_still_rejects_fallback(self) -> None:
+        """"Arial Bold" vira "Arial:style=Bold" no fontconfig; família ou estilo trocados continuam recusados."""
+
+        self.assertEqual(
+            plan_validation._fontconfig_patterns("Arial Bold Italic"),
+            ["Arial Bold Italic", "Arial Bold:style=Italic", "Arial:style=Bold Italic"],
+        )
+        self.assertEqual(plan_validation._fontconfig_patterns("A-B: C,D"), ["A-B: C,D", "A\\-B\\::style=C\\,D"])
+        with workspace_tempdir() as root:
+            bold = root / "Arial Bold.ttf"
+            bold.write_bytes(b"font")
+            answers = {
+                "Arial Bold": "Verdana\tRegular\t/fallback/Verdana.ttf\n",
+                "Arial:style=Bold": f"Arial\tBold,Negrita\t{bold}\n",
+                "Arial Nope": "Verdana\tRegular\t/fallback/Verdana.ttf\n",
+                "Arial:style=Nope": f"Arial\tRegular\t{root / 'Arial.ttf'}\n",
+            }
+
+            def fake_run(command, **_kwargs):
+                return subprocess.CompletedProcess(command, 0, stdout=answers[command[-1]], stderr="")
+
+            with (
+                patch.object(plan_validation, "resolve_executable", return_value=Path("/bin/fc-match")),
+                patch.object(plan_validation.subprocess, "run", side_effect=fake_run),
+                patch.object(plan_validation, "_validated_font_file", side_effect=lambda path: path),
+            ):
+                self.assertEqual(plan_validation._resolve_fontconfig_font_file("Arial Bold"), bold)
+                self.assertIsNone(plan_validation._resolve_fontconfig_font_file("Arial Nope"))
+
     def test_resolved_font_path_stays_internal_and_out_of_public_plan_contract(self) -> None:
         """Confirma que o caminho concreto serve ao renderer, mas não ao hash ou envelope público."""
 
@@ -332,9 +379,7 @@ class PlanValidationTests(unittest.TestCase):
             registry = FakeWinreg({
                 "HKLM": [("Arial Bold (TrueType)", font_path.name, 1)],
             })
-            with patch.object(plan_validation, "winreg", registry), patch.object(
-                plan_validation.sys, "platform", "win32"
-            ), patch.dict(
+            with patch.object(plan_validation, "winreg", registry), simulate_windows_fonts(), patch.dict(
                 os.environ,
                 {
                     "WINDIR": str(system_root),

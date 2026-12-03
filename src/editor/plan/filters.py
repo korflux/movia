@@ -71,10 +71,13 @@ AUDIO_FILTERS = frozenset({
     "silencedetect", "speechnorm", "stereotools", "stereowiden", "superequalizer", "surround", "tiltshelf",
     "treble", "tremolo", "vibrato", "virtualbass", "volume", "volumedetect",
 })
-# Leem ou gravam arquivo, recebem comando de fora ou carregam modelo.
+# Leem ou gravam arquivo, recebem comando de fora ou carregam modelo ou biblioteca. A última linha vem do `ffmpeg-full` do
+# Homebrew (macOS, 9.1), que traz filtros ausentes no build do Windows: `frei0r` carrega um plugin nativo pelo nome,
+# `ocr` lê dados do Tesseract (`datapath`), `qrencode` lê `textfile` e `whisper` carrega modelo e grava `destination`.
 IO_FILTERS = frozenset({
     "arnndn", "asendcmd", "ass", "azmq", "cover_rect", "fieldhint", "find_rect", "fsync", "lut1d", "lut3d",
     "removelogo", "sendcmd", "subtitles", "vidstabdetect", "vidstabtransform", "zmq",
+    "frei0r", "ocr", "qrencode", "whisper",
 })
 # Mudam o número de quadros, o relógio ou a duração.
 TIMING_FILTERS = frozenset({
@@ -92,6 +95,10 @@ HARDWARE_FILTERS = frozenset({
     "hwupload_cuda", "mestimate_d3d12", "pad_cuda", "pad_vaapi", "procamp_vaapi", "scale_cuda", "scale_d3d11",
     "scale_d3d12", "scale_qsv", "scale_vaapi", "sharpness_vaapi", "sr_amf", "thumbnail_cuda", "tonemap_vaapi",
     "transpose_cuda", "transpose_vaapi", "vpp_amf", "vpp_qsv", "yadif_cuda",
+    # `ffmpeg-full` do Homebrew (macOS, 9.1): Vulkan (MoltenVK), VideoToolbox e Core Image, todos na GPU.
+    "avgblur_vulkan", "blackdetect_vulkan", "bwdif_vulkan", "chromaber_vulkan", "coreimage", "flip_vulkan",
+    "fruc_vulkan", "gblur_vulkan", "hflip_vulkan", "interlace_vulkan", "nlmeans_vulkan", "scale_vt", "scale_vulkan",
+    "scdet_vulkan", "transpose_vt", "transpose_vulkan", "vflip_vulkan", "yadif_videotoolbox",
 })
 # Opções de arquivo dos filtros aceitos (lidas de `ffmpeg -h filter=<nome>` na 9.0.1). Nesses filtros a opção é
 # recusada pelo nome e o argumento posicional também.

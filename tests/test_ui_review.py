@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import shutil
+import signal
 import socket
 import sys
 import threading
@@ -41,7 +42,7 @@ from editor.ui.review import (ReviewManager, _Episode, _EpisodeWindow, _job_kind
 from editor.ui.sessions import SessionStore
 from editor.ui.state import PlanState
 
-from tests.support import require_dependency
+from tests.support import make_directory_link, remove_directory_link, require_dependency
 from tests.test_decode_windows import segment
 from tests.test_live_stream import create_ntsc_source, probe, top_level_boxes
 from tests.test_proxy_build import make_source, probe_video, write_plan
@@ -378,6 +379,7 @@ class ReviewBenchmarkContractTests(UiTestCase):
         with self.assertRaises(ValueError):
             bench.delivery_profile(packets, [(1.0, 10)])  # chegada que não cobre nenhum pacote
 
+    @unittest.skipUnless(os.name == "nt", "o bench de revisão mede processos e CPU pela API do Windows (kernel32 e psapi)")
     def test_resource_summary_and_background_load_report_real_numbers(self):
         """A carga de fundo vem do sistema operacional e o resumo de recursos dos processos amostrados."""
         bench = self.bench()
@@ -414,6 +416,7 @@ class ReviewBenchmarkContractTests(UiTestCase):
             (original / "approval.json").write_text("{\"ok\": false}", encoding="utf-8")
             self.assertNotEqual(bench.original_identity(original), before)
 
+    @unittest.skipUnless(os.name == "nt", "o bench de revisão mede processos e CPU pela API do Windows (kernel32 e psapi)")
     def test_cold_case_uses_a_new_isolated_work_each_time_and_every_case_reports(self):
         """Frio é trabalho isolado novo, válido antes e depois da persistência; cada caso devolve seus campos.
 
@@ -472,6 +475,7 @@ class ReviewBenchmarkContractTests(UiTestCase):
                 stopped, envelope = run_cli("ui", "stop", "--workdir", str(workdir), "--json")
                 self.assertEqual(envelope["data"]["state"], "not_running", workdir.name)  # nenhuma interface ficou viva
 
+    @unittest.skipUnless(os.name == "nt", "o bench de revisão mede processos e CPU pela API do Windows (kernel32 e psapi)")
     def test_forced_cpu_runs_the_server_in_this_process_without_gpu_and_leaves_nothing_alive(self):
         """Passo 4: a CPU forçada é só da bench, em processo; o produto não ganha opção nem processo registrado.
 
@@ -499,6 +503,7 @@ class ReviewBenchmarkContractTests(UiTestCase):
                 self.assertFalse((workdir / ".tmp" / "ui-instance.json").exists(), workdir.name)
             self.assertTrue(result["integrity"]["original_unchanged"])
 
+    @unittest.skipUnless(os.name == "nt", "o bench de revisão mede processos e CPU pela API do Windows (kernel32 e psapi)")
     def test_case_selection_runs_only_the_requested_cases(self):
         """Complementar uma medição só com o caso frio não roda reabertura, alteração, custo nem referência PCM."""
         bench = self.bench()
@@ -518,6 +523,7 @@ class ReviewBenchmarkContractTests(UiTestCase):
             self.assertEqual({sample["repetition"] for sample in result["samples"]}, {3})
             self.assertTrue(any(sample["phase"] == "primeiro_pedido" and "proxy" in sample for sample in result["samples"]))
 
+    @unittest.skipUnless(os.name == "nt", "o bench de revisão mede processos e CPU pela API do Windows (kernel32 e psapi)")
     def test_browser_mode_brackets_each_phase_with_ui_start_and_ui_stop(self):
         """Cada fase do navegador roda com a interface do trabalho isolado viva, e nenhuma sobra depois."""
         node = shutil.which("node")
@@ -597,6 +603,7 @@ class ReviewBenchmarkContractTests(UiTestCase):
                 module.validate_paths(original, output)
             self.assertEqual(source.read_bytes(), b"preservar")
 
+    @unittest.skipUnless(os.name == "nt", "o bench de revisão mede processos e CPU pela API do Windows (kernel32 e psapi)")
     def test_resource_sampler_reads_own_real_process(self):
         spec = importlib.util.spec_from_file_location("bench_review", Path(__file__).resolve().parents[1] / "scripts" / "bench_review.py")
         module = importlib.util.module_from_spec(spec)
@@ -1558,14 +1565,13 @@ class ReviewApiTests(UiTestCase):
             marker = elsewhere / ".tmp" / "preservar.txt"
             marker.write_bytes(b"preservar")
             junction = root / ".tmp" / CACHE_DIRECTORY
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(elsewhere / ".tmp")],
-                           check=True, capture_output=True)
+            make_directory_link(junction, elsewhere / ".tmp")
             try:
                 with self.assertRaises(CliError):
                     cleanup_review(root)
                 self.assertEqual(marker.read_bytes(), b"preservar")
             finally:
-                junction.rmdir()
+                remove_directory_link(junction)
 
     # --- Phase 9, passo 7: `ui clean` (A10 e A11) sobre o núcleo `clean_review_cache` ----------------------------------
 
@@ -1666,7 +1672,7 @@ class ReviewApiTests(UiTestCase):
                     shutil.rmtree(root / ".tmp")
                     link = root / ".tmp"
                     target = elsewhere / ".tmp"
-                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+                make_directory_link(link, target)
                 try:
                     with self.assertRaises(review_module.CacheCleanRefused) as caught:
                         review_module.clean_review_cache(root)
@@ -1675,7 +1681,7 @@ class ReviewApiTests(UiTestCase):
                     self.assertEqual(cache_snapshot(elsewhere), foreign_before)
                     self.assertEqual(guarded.read_bytes(), b"preservar")
                 finally:
-                    os.rmdir(link)
+                    remove_directory_link(link)
 
     def test_clean_refuses_entries_without_a_proof_of_ownership_and_deletes_nothing(self):
         """A11: sem marcador próprio, com marcador alheio, arquivo fora do formato ou inventário inválido: `not_owned`."""
@@ -1840,8 +1846,7 @@ class ReviewApiTests(UiTestCase):
                         elsewhere = root / "elsewhere"
                         self.write_extra_plan(elsewhere, "a", simple_plan())
                         link = root / "plans"
-                        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(elsewhere / "plans")],
-                                       check=True, capture_output=True)
+                        make_directory_link(link, elsewhere / "plans")
                     else:
                         for number in range(101):
                             self.write_extra_plan(root, f"p{number:03d}", "{}")
@@ -1855,7 +1860,7 @@ class ReviewApiTests(UiTestCase):
                         self.assertEqual(used.read_bytes(), content, "o descarte apagou a fonte da raiz")
                     finally:
                         if link is not None:
-                            os.rmdir(link)
+                            remove_directory_link(link)
 
     def test_clean_with_an_unreadable_extra_plan_keeps_the_unproven_deletes_the_proven_and_warns(self):
         """A14: `plans/y/plan.json` ilegível: o sem identidade provada fica, o provado sai e o envelope avisa o plano."""
@@ -1921,13 +1926,12 @@ class ReviewApiTests(UiTestCase):
                     else:
                         (root / "plans").mkdir()
                         link, target = root / "plans" / "a", real / "plans" / "a"
-                    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                                   check=True, capture_output=True)
+                    make_directory_link(link, target)
                     try:
                         self.refuse_unsafe_plans_folder(root, with_cache=with_cache)
                         self.assertTrue((real / "plans" / "a" / "plan.json").is_file(), "o alvo do link foi tocado")
                     finally:
-                        os.rmdir(link)
+                        remove_directory_link(link)
 
     def test_clean_refuses_more_than_the_limit_of_plans_with_and_without_a_cache(self):
         """A19: 101 planos em `plans/` recusa `unsafe`, com e sem cache, sem apagar nada."""
@@ -3248,7 +3252,13 @@ class PersistentCacheTests(BigSourceTestCase):
                 child.kill()
                 child.wait(timeout=10)
                 for pid in ffmpeg_pids_using(root.name):
-                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
+                    else:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
             orphan = cache_files(root, ".part")
             self.assertEqual(len(orphan), 1, "o encerramento forçado não deixou o .part do teste")
             review = RestartableReview(root)
@@ -3639,11 +3649,11 @@ def behind_a_junction(link, moved):
     apague, por esse caminho, o que está fisicamente fora de `.tmp/.review-cache`.
     """
     os.rename(link, moved)
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(moved)], check=True, capture_output=True)
+    make_directory_link(link, moved)
     try:
         yield
     finally:
-        os.rmdir(link)  # remove só a junction
+        remove_directory_link(link)  # remove só a junction
         os.rename(moved, link)
 
 

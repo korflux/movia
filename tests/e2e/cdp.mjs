@@ -12,8 +12,15 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import process from "node:process";
 
-export const DEFAULT_CHROME = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+// Instalação padrão do Chrome por sistema; `--chrome` (ou o parâmetro de `openChrome`) troca o executável.
+const CHROME_BY_PLATFORM = {
+  win32: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  darwin: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  linux: "/usr/bin/google-chrome",
+};
+export const DEFAULT_CHROME = CHROME_BY_PLATFORM[process.platform] ?? CHROME_BY_PLATFORM.linux;
 export const READY_TIMEOUT_MS = 20_000;
 const POLL_MS = 100;
 

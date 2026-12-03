@@ -106,6 +106,13 @@ pwsh -NoProfile -File scripts/install.ps1 -Verify
 ```
 
 No macOS, o mesmo fluxo vale com `scripts/install.sh` (`--install`, `--install-ffmpeg`, `--install-models`, `--verify`).
+No Mac, use o FFmpeg completo do Homebrew (`brew install ffmpeg-full`; o `ffmpeg` padrão vem sem `drawtext` e `zscale`,
+e `capabilities` marca o render como não suportado) e copie-o com
+`scripts/install.sh --install-ffmpeg --ffmpeg-source /opt/homebrew/Cellar/ffmpeg-full/<versão>/bin`. A suíte de testes
+chama `ffmpeg` e `ffprobe` pelo PATH, então ponha `/opt/homebrew/opt/ffmpeg-full/bin` antes do Homebrew (o
+`ffmpeg-full` é keg-only e não entra no PATH sozinho). Deixe o repositório e
+os trabalhos fora de pastas sincronizadas pelo iCloud Drive (Mesa e Documentos): o serviço cria um segundo link físico em
+cada arquivo, e o editor recusa, por segurança, arquivo de cache com mais de um link.
 Os detalhes estão em [`skills/vibe-editor/references/installation.md`](skills/vibe-editor/references/installation.md).
 
 **Ligue a skill ao seu agente** (cria links em `~/.claude/skills` e `~/.agents/skills`, sem sobrescrever nada):

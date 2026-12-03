@@ -8,9 +8,11 @@ módulo de teste. A prova do comportamento está em `tests/test_support.py`.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 import warnings
@@ -204,6 +206,42 @@ def require_fixtures(*paths: Path) -> None:
     missing = [str(path) for path in paths if not path.exists()]
     if missing:
         _fail_missing("fixture", missing)
+
+
+def remove_directory_link(link: Path | str) -> None:
+    """Remove só o link criado por `make_directory_link`, nunca o alvo: `rmdir` na junction do Windows, `unlink` no symlink."""
+
+    if sys.platform == "win32":
+        os.rmdir(link)
+    else:
+        os.unlink(link)
+
+
+def make_directory_link(link: Path, target: Path, *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    """Cria um link de diretório de prova: junction (`mklink /J`, sem privilégio) no Windows e symlink nos demais.
+
+    Os dois são o mesmo ataque para o editor (componente que redireciona para fora do trabalho) e os dois são recusados
+    pela mesma checagem (`is_regular_path`). Devolve o resultado como o `subprocess.run` que substitui (`returncode` 0 se
+    criou); com `check`, falha como ele (`CalledProcessError`).
+    """
+
+    if sys.platform == "win32":
+        return subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=check, capture_output=True)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        returncode = 0
+    except OSError:
+        if check:
+            raise
+        returncode = 1
+    return subprocess.CompletedProcess(["symlink", str(link), str(target)], returncode, b"", b"")
+
+
+CHROME = Path({
+    "win32": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "darwin": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+}.get(sys.platform, "/usr/bin/google-chrome"))
+"""Chrome que os E2E dirigem por CDP, na instalação padrão de cada sistema (o mesmo `DEFAULT_CHROME` de `tests/e2e/cdp.mjs`)."""
 
 
 def require_dependency(found: object, name: str) -> None:

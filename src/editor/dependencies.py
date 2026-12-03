@@ -19,12 +19,16 @@ from typing import Any, Sequence
 ALLOWED_MODEL_NAMES = ("tiny", "base", "small")
 REPARSE_POINT_ATTRIBUTE = 0x400
 RENDER_ENCODERS = ("libx264", "aac")
+# Filtros de biblioteca externa do grafo de render: `drawtext` (camadas de texto) e `zscale` (tone mapping HDR).
+RENDER_FILTERS = ("drawtext", "zscale")
 # Aceleração opcional por GPU NVIDIA: encoder H.264 e decode CUDA; o baseline continua libx264.
 GPU_VIDEO_ENCODER = "h264_nvenc"
 GPU_HWACCEL = "cuda"
 WINDOWS_MAX_COMMAND_CHARACTERS = 32_767
 FALLBACK_POSIX_MAX_COMMAND_CHARACTERS = 131_072
 _ENCODER_LINE = re.compile(r"^\s*[A-Z.]{6}\s+(\S+)")
+# Linha de `ffmpeg -filters`: flags (`T.`, `.S`, `TSC`...), nome e tipo de entrada e saída (`V->V`).
+_FILTER_LINE = re.compile(r"^\s*[A-Z.]{2,3}\s+(\S+)\s+\S*->\S*")
 
 
 def is_windows() -> bool:
@@ -35,11 +39,14 @@ def is_windows() -> bool:
 
 
 def ffmpeg_filter_option() -> str:
-    """Devolve a flag de filtro por arquivo exigida pelo FFmpeg de cada sistema."""
+    """Devolve a flag que faz o FFmpeg ler o grafo de filtros de um arquivo.
 
-    # Windows lê o grafo UTF-8 por arquivo com `-/filter_complex`; demais usam `-filter_complex`.
-    # O transporte continua por arquivo nos dois casos, sem devolver o grafo à linha de comando.
-    return "-/filter_complex" if is_windows() else "-filter_complex"
+    O prefixo `-/` é do FFmpeg (7+) e vale em qualquer sistema: o valor da opção é o caminho de um arquivo UTF-8.
+    Sem ele, `-filter_complex <caminho>` trata o caminho como o próprio grafo e falha ("No such filter"), que era o
+    que acontecia no macOS e no Linux.
+    """
+
+    return "-/filter_complex"
 
 
 def max_command_characters() -> int:
@@ -92,23 +99,30 @@ def _package_root() -> Path:
 
 
 def resolve_executable(name: str) -> Path | None:
-    """Resolve somente executáveis regulares locais, priorizando o bundle `.tools` do projeto."""
+    """Resolve somente executáveis regulares locais, priorizando o bundle `.tools` do projeto.
+
+    O bundle `.tools` do repositório é estrito: link ali é recusado, porque o instalador copia arquivos comuns. O
+    candidato do PATH pode ser link (o Homebrew publica `/opt/homebrew/bin/ffmpeg` como link para o Cellar): o
+    PATH já é confiança do operador, e o que se aceita e se devolve é o destino final, que precisa ser arquivo
+    comum. Link quebrado, em ciclo ou que aponte para pasta continua recusado.
+    """
 
     # Sem `.exe` fora do Windows; `.tools/ffmpeg` tem prioridade sobre o PATH nos dois sistemas.
     executable_name = f"{name}.exe" if is_windows() else name
-    candidates: list[Path] = []
     if name in {"ffmpeg", "ffprobe"}:
         for root in (_package_root(), Path.cwd()):
-            candidates.append(root / ".tools" / "ffmpeg" / executable_name)
+            candidate = root / ".tools" / "ffmpeg" / executable_name
+            if is_regular_path(candidate):
+                return candidate.resolve()
 
     resolved = shutil.which(name)
-    if resolved:
-        candidates.append(Path(resolved))
-
-    for candidate in candidates:
-        if is_regular_path(candidate):
-            return candidate.resolve()
-    return None
+    if not resolved:
+        return None
+    try:
+        target = Path(resolved).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return target if is_regular_path(target) else None
 
 
 def run_local_probe(executable: Path, arguments: Sequence[str]) -> dict[str, Any] | None:
@@ -201,6 +215,49 @@ def probe_ffmpeg_encoders(executable: Path | None = None) -> dict[str, Any]:
     }
 
 
+def probe_ffmpeg_filters(executable: Path | None = None) -> dict[str, Any]:
+    """Confirma os filtros de bibliotecas externas que o grafo de render usa (`RENDER_FILTERS`).
+
+    Os filtros nativos do FFmpeg existem em qualquer build; `drawtext` (freetype) e `zscale` (zimg) dependem de
+    opções de compilação e faltam em builds enxutos, como o `ffmpeg` do Homebrew (o `ffmpeg-full` os traz).
+    """
+
+    candidate = executable or resolve_executable("ffmpeg")
+    if candidate is None:
+        return {
+            "status": "missing",
+            "available": [],
+            "missing": list(RENDER_FILTERS),
+            "reason": "FFmpeg não está disponível localmente",
+        }
+
+    probe = run_local_probe(candidate, ("-hide_banner", "-filters"))
+    if probe is None or probe["returncode"] != 0:
+        return {
+            "status": "unsupported",
+            "available": [],
+            "missing": list(RENDER_FILTERS),
+            "reason": "não foi possível sondar os filtros do FFmpeg",
+        }
+
+    names = {
+        match.group(1)
+        for line in probe["output"].splitlines()
+        if (match := _FILTER_LINE.match(line)) is not None
+    }
+    missing = [name for name in RENDER_FILTERS if name not in names]
+    return {
+        "status": "available" if not missing else "unsupported",
+        "available": [name for name in RENDER_FILTERS if name in names],
+        "missing": missing,
+        "reason": (
+            "filtros drawtext e zscale disponíveis"
+            if not missing
+            else "o FFmpeg local foi compilado sem um ou mais filtros exigidos (drawtext exige freetype; zscale, zimg)"
+        ),
+    }
+
+
 def gpu_acceleration_available(executable: Path | None = None) -> bool:
     """Informa se o FFmpeg expõe NVENC e decode CUDA, sem provar que a GPU funciona."""
 
@@ -229,9 +286,10 @@ def detect_ffmpeg() -> dict[str, Any]:
         status = "unsupported"
     else:
         status = "missing"
+    ffmpeg_available = tools["ffmpeg"]["status"] == "available"
     encoders = (
         probe_ffmpeg_encoders(Path(tools["ffmpeg"]["path"]))
-        if tools["ffmpeg"]["status"] == "available"
+        if ffmpeg_available
         else {
             "status": tools["ffmpeg"]["status"],
             "available": [],
@@ -239,11 +297,22 @@ def detect_ffmpeg() -> dict[str, Any]:
             "reason": "FFmpeg não está disponível para sondar encoders",
         }
     )
+    filters = (
+        probe_ffmpeg_filters(Path(tools["ffmpeg"]["path"]))
+        if ffmpeg_available
+        else {
+            "status": tools["ffmpeg"]["status"],
+            "available": [],
+            "missing": list(RENDER_FILTERS),
+            "reason": "FFmpeg não está disponível para sondar filtros",
+        }
+    )
     return {
         "status": status,
         "version": tools["ffmpeg"]["version"],
         "tools": tools,
         "encoders": encoders,
+        "filters": filters,
     }
 
 

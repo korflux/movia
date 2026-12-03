@@ -6,7 +6,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
-import shutil
+import os
 import subprocess
 import sys
 import unittest
@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from editor.contracts import CliError
 from editor.workdir import init_workdir
-from tests.support import remove_tree, require_dependency
+from tests.support import make_directory_link, remove_directory_link, remove_tree
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -262,10 +262,7 @@ class InitTests(unittest.TestCase):
             self.assertFalse(workdir.exists())
 
     def test_managed_junction_is_rejected_before_partial_creation(self) -> None:
-        """Confirma que uma junction dentro do trabalho não é seguida nem deixa estado parcial."""
-
-        powershell = shutil.which("pwsh")
-        require_dependency(powershell, "pwsh 7 (cria a junction de prova)")
+        """Confirma que uma junction (symlink fora do Windows) dentro do trabalho não é seguida nem deixa estado parcial."""
 
         with workspace_tempdir() as parent:
             workdir = parent / "job"
@@ -273,21 +270,7 @@ class InitTests(unittest.TestCase):
             target = parent / "physical-target"
             target.mkdir()
             link = workdir / "analysis"
-            quoted_link = "'" + str(link).replace("'", "''") + "'"
-            quoted_target = "'" + str(target).replace("'", "''") + "'"
-            create = subprocess.run(
-                [
-                    powershell,
-                    "-NoProfile",
-                    "-Command",
-                    f"New-Item -ItemType Junction -Path {quoted_link} -Target {quoted_target} | Out-Null",
-                ],
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-            )
+            create = make_directory_link(link, target, check=False)
             self.assertEqual(create.returncode, 0, create.stdout + create.stderr)
             try:
                 result = run_module("init", "--workdir", str(workdir), "--json")
@@ -295,19 +278,8 @@ class InitTests(unittest.TestCase):
                 self.assertFalse((workdir / ".tmp").exists())
                 self.assertFalse((target / "audio").exists())
             finally:
-                subprocess.run(
-                    [
-                        powershell,
-                        "-NoProfile",
-                        "-Command",
-                        f"if (Test-Path -LiteralPath {quoted_link}) {{ Remove-Item -LiteralPath {quoted_link} -Force }}",
-                    ],
-                    cwd=PROJECT_ROOT,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=False,
-                )
+                if os.path.lexists(link):
+                    remove_directory_link(link)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,15 @@ Python do ambiente virtual do repositório:
 .venv\Scripts\python.exe -B -m editor <comando>
 ```
 
+No macOS e no Linux o Python do ambiente virtual fica em `.venv/bin/python`:
+
+```text
+.venv/bin/python -B -m editor <comando>
+```
+
+Os exemplos desta skill e das referências usam a forma do Windows; fora dele, troque
+`.venv\Scripts\python.exe` por `.venv/bin/python` e mantenha o resto do comando.
+
 Use `editor <comando>` somente quando o executável instalado estiver confirmado no
 ambiente atual.
 

@@ -22,3 +22,6 @@ tmp-*/
 
 # Metadados gerados pela instalação em modo editável (pip install -e .).
 *.egg-info/
+
+# Binários locais copiados pelo instalador (--install-ffmpeg, --install-gitleaks) não fazem parte da fonte.
+.tools/

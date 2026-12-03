@@ -19,13 +19,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 import subprocess
 import unittest
 from pathlib import Path
 from typing import Any
 
-from tests.support import require_dependency
+from tests.support import make_directory_link, remove_directory_link, require_dependency
 from tests.test_cli_contract import run_module, workspace_tempdir
 
 
@@ -471,21 +470,16 @@ class CaptionsSuggestTests(unittest.TestCase):
             publish_target = physical / "main.json"
             publish_target.write_text(json.dumps(artifact("main", speech_segments())), encoding="utf-8")
             link = workdir / "analysis" / "transcription"
-            created = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link), str(physical)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            require_dependency(created.returncode == 0, "junction de prova (mklink /J)")
+            created = make_directory_link(link, physical, check=False)
+            require_dependency(created.returncode == 0, "link de diretório de prova (junction ou symlink)")
             try:
                 result, payload = suggest(workdir)
                 self.assert_error(result, payload, "ANALYSIS_INVALID", STATE_EXIT_CODE)
                 self.assertNotIn("chunks", result.stdout)
             finally:
-                # `rmdir` numa junction remove só o link, nunca o alvo.
+                # Remove só o link, nunca o alvo.
                 try:
-                    os.rmdir(link)
+                    remove_directory_link(link)
                 except OSError:
                     pass
 

@@ -298,19 +298,53 @@ def _fontconfig_name_matches(name: str, family: str, style: str) -> bool:
     )
 
 
+def _escape_fontconfig_value(value: str) -> str:
+    """Escapa os separadores de padrão do fontconfig (`-`, `:`, `,`); a barra invertida já é recusada no plano."""
+
+    return re.sub(r"([-:,])", r"\\\1", value)
+
+
+def _fontconfig_patterns(name: str) -> list[str]:
+    """Padrões consultados, do mais literal ao particionado em família e estilo.
+
+    O registro do Windows indexa "Arial Bold" como nome; o fontconfig só conhece a família "Arial" com o estilo
+    "Bold" e, para o nome inteiro, devolve a fonte de fallback. Por isso, depois do nome literal, tenta cada corte
+    "família:style=estilo" das palavras finais. A conferência de `_fontconfig_name_matches` continua valendo para
+    todos, então um estilo inexistente ainda é recusado em vez de cair no Regular.
+    """
+
+    words = name.split()
+    patterns = [name]
+    for cut in range(len(words) - 1, 0, -1):
+        family = _escape_fontconfig_value(" ".join(words[:cut]))
+        style = _escape_fontconfig_value(" ".join(words[cut:]))
+        patterns.append(f"{family}:style={style}")
+    return patterns
+
+
 def _resolve_fontconfig_font_file(name: str) -> Path | None:
     """Consulta o fontconfig por arquivo concreto, sem criar configuração lateral no trabalho."""
 
     executable = resolve_executable("fc-match")
     if executable is None:
         return None
+    for pattern in _fontconfig_patterns(name):
+        resolved = _query_fontconfig_font_file(executable, name, pattern)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _query_fontconfig_font_file(executable: Path, name: str, pattern: str) -> Path | None:
+    """Uma consulta ao `fc-match`; só devolve o arquivo se a família e o estilo achados correspondem a `name`."""
+
     try:
         result = subprocess.run(
             [
                 str(executable),
                 "-f",
                 "%{family}\t%{style}\t%{file}\n",
-                name,
+                pattern,
             ],
             capture_output=True,
             text=True,

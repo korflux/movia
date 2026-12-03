@@ -80,7 +80,7 @@ from editor.ui.playback import ProcessSlots
 from editor.ui.selection import format_timecode
 from editor.ui.sessions import SessionStore
 from editor.ui.state import PlanState
-from tests.support import remove_tree
+from tests.support import make_directory_link, remove_directory_link, remove_tree
 from tests.test_decode_windows import create_gop_source, plan as base_plan, segment, track
 from tests.test_live_stream import probe, run_ffmpeg, top_level_boxes
 from tests.test_proxy_build import make_source
@@ -155,9 +155,67 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+def plant_presence(workdir: Path, record: bytes) -> Callable[[], None]:
+    """Planta a posse com `record` como se fosse de outro processo e devolve quem a solta.
+
+    No Windows é o mapeamento nomeado (`_create_mapping`); nos demais, o arquivo da posse com `flock` exclusivo num descritor
+    próprio, que conflita com o das consultas mesmo dentro deste processo (a trava é por abertura do arquivo).
+    """
+
+    if WINDOWS:
+        handle = ui_instance._create_mapping(ui_instance.presence_data_name(workdir), record)
+        assert handle is not None, "o teste não conseguiu plantar o mapeamento"
+        return lambda: ui_instance._kernel32().CloseHandle(handle)
+    import fcntl
+
+    descriptor = ui_instance.open_posix_lock_file(ui_instance.presence_name(workdir), create=True)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.ftruncate(descriptor, 0)
+    os.pwrite(descriptor, record, 0)
+    return lambda: os.close(descriptor)
+
+
+def raw_presence(workdir: Path) -> bytes:
+    """Conteúdo bruto do objeto da posse: a página do mapeamento no Windows, o arquivo inteiro nos demais."""
+
+    if WINDOWS:
+        kernel32 = ui_instance._kernel32()
+        handle = kernel32.OpenFileMappingW(0x0004, False, ui_instance.presence_data_name(workdir))
+        assert handle, "o mapeamento da posse não existe"
+        try:
+            view = kernel32.MapViewOfFile(handle, 0x0004, 0, 0, 4096)
+            assert view, "o mapeamento da posse não abriu"
+            raw = ctypes.string_at(view, 4096)
+            kernel32.UnmapViewOfFile(view)
+        finally:
+            kernel32.CloseHandle(handle)
+        return raw
+    descriptor = ui_instance.open_posix_lock_file(ui_instance.presence_name(workdir), create=False)
+    try:
+        return os.pread(descriptor, 4096, 0)
+    finally:
+        os.close(descriptor)
+
+
+def _posix_processes() -> list[tuple[int, int, str]]:
+    """`(pid, ppid, linha de comando)` de todos os processos, pelo `ps` (macOS e Linux)."""
+
+    result = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, check=True,
+                            timeout=60)
+    processes = []
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            processes.append((int(parts[0]), int(parts[1]), parts[2]))
+    return processes
+
+
 def ffmpeg_pids_using(marker: str) -> list[int]:
     """PIDs de FFmpeg cuja linha de comando cita `marker` (o nome único do trabalho), para provar que não sobrou órfão."""
 
+    if not WINDOWS:
+        return [pid for pid, _, command in _posix_processes()
+                if Path(command.split(" ", 1)[0]).name == "ffmpeg" and marker in command]
     script = (
         "Get-CimInstance Win32_Process -Filter \"Name='ffmpeg.exe'\" | "
         f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | ForEach-Object {{ $_.ProcessId }}"
@@ -174,9 +232,13 @@ def server_count(marker: str) -> int:
 
     No Windows o `python.exe` de um venv é um lançador que cria o interpretador real como filho, então um servidor aparece
     como dois processos de mesma linha de comando; o servidor é o que não tem o pai na lista. Só processos Python entram:
-    o PowerShell desta consulta cita a mesma linha de comando e não deve contar.
+    o PowerShell desta consulta cita a mesma linha de comando e não deve contar. Fora do Windows o `python` do venv é o
+    próprio interpretador (sem lançador), e a consulta é o `ps`, que não cita o marcador.
     """
 
+    if not WINDOWS:
+        return sum(1 for _, _, command in _posix_processes()
+                   if "editor.ui.server" in command and marker in command and "python" in Path(command.split(" ", 1)[0]).name)
     script = (
         "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
         f"Where-Object {{ $_.CommandLine -like '*editor.ui.server*' -and $_.CommandLine -like '*{marker}*' }} | "
@@ -732,10 +794,7 @@ class InstanceProcessTests(BigSourceTestCase):
             outside.write_text(json.dumps(valid), encoding="utf-8")
             shutil.rmtree(workdir / ".tmp")
             junction = workdir / ".tmp"
-            subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(junction), str(elsewhere / ".tmp")],
-                check=True, capture_output=True,
-            )
+            make_directory_link(junction, elsewhere / ".tmp")
             try:
                 self.assertIsNone(ui_instance.read_instance(workdir))
                 started, envelope = self.start(workdir)
@@ -747,7 +806,7 @@ class InstanceProcessTests(BigSourceTestCase):
                 # Nada foi lido, apagado nem escrito pela junção.
                 self.assertEqual(json.loads(outside.read_text(encoding="utf-8")), valid)
             finally:
-                os.rmdir(junction)
+                remove_directory_link(junction)
 
     @staticmethod
     def reap_process(process: subprocess.Popen[bytes]) -> None:
@@ -1207,8 +1266,6 @@ class InstanceProcessTests(BigSourceTestCase):
     def test_a_presence_mapping_that_cannot_be_read_counts_as_held_so_stop_start_and_clean_refuse(self) -> None:
         with ui_workdir() as workdir:
             self.install(workdir, simple_plan())
-            name = ui_instance.presence_data_name(workdir)
-            kernel32 = ui_instance._kernel32()
             pack = ui_instance._PRESENCE_RECORD.pack
             valid_id = bytes(range(16))
             planted = (
@@ -1221,8 +1278,7 @@ class InstanceProcessTests(BigSourceTestCase):
             )
             for label, record in planted:
                 with self.subTest(label):
-                    handle = ui_instance._create_mapping(name, record)
-                    self.assertIsNotNone(handle, "o teste não conseguiu plantar o mapeamento")
+                    release = plant_presence(workdir, record)
                     try:
                         self.assertIsNone(ui_instance.read_presence(workdir))
                         self.assertTrue(ui_instance.server_presence_held(workdir))
@@ -1237,7 +1293,7 @@ class InstanceProcessTests(BigSourceTestCase):
                             self.assertNotIn(workdir.name, caught.exception.message)
                         self.assertFalse((workdir / ".tmp" / "ui-instance.json").exists(), "a recusa subiu um servidor")
                     finally:
-                        kernel32.CloseHandle(handle)
+                        release()
                     self.assertFalse(ui_instance.server_presence_held(workdir))
             self.assertEqual(ui_instance.stop_ui(workdir), {"state": "not_running"})
 
@@ -1254,17 +1310,8 @@ class InstanceProcessTests(BigSourceTestCase):
             self.assertEqual((presence.pid, presence.port), (data["pid"], data["port"]))
             self.assertTrue(ui_instance.probe(presence), "o mapeamento deve levar a um servidor que responde com a identidade dele")
             self.assertEqual(ui_instance.presence_data_name(workdir), ui_instance.presence_name(workdir) + "-data")
-            # O conteúdo bruto do objeto (a página inteira) tem a marca e a identidade, e nada do token.
-            kernel32 = ui_instance._kernel32()
-            handle = kernel32.OpenFileMappingW(0x0004, False, ui_instance.presence_data_name(workdir))
-            self.assertTrue(handle)
-            try:
-                view = kernel32.MapViewOfFile(handle, 0x0004, 0, 0, 4096)
-                self.assertTrue(view)
-                raw = ctypes.string_at(view, 4096)
-                kernel32.UnmapViewOfFile(view)
-            finally:
-                kernel32.CloseHandle(handle)
+            # O conteúdo bruto do objeto (a página inteira, ou o arquivo) tem a marca e a identidade, e nada do token.
+            raw = raw_presence(workdir)
             self.assertEqual(raw[:4], b"EUI1")
             self.assertIn(bytes.fromhex(registered.instance_id), raw)
             self.assertNotIn(registered.token.encode(), raw)
@@ -1455,13 +1502,12 @@ class InstanceProcessTests(BigSourceTestCase):
                              {"state": "cleaned", "files": 1, "bytes": len(b"derivado"), "preserved": 0})
             if WINDOWS:
                 # Junction no lugar do cache: nunca é seguida.
-                subprocess.run(["cmd", "/c", "mklink", "/J", str(directory), str(elsewhere / ".tmp")],
-                               check=True, capture_output=True)
+                make_directory_link(directory, elsewhere / ".tmp")
                 try:
                     refused("junction", "UI_CLEAN_UNSAFE", 5)
                     self.assertEqual(guarded.read_bytes(), b"preservar")
                 finally:
-                    os.rmdir(directory)
+                    remove_directory_link(directory)
 
     # --- Phase 11, passo 4: `ui clean` e os planos de `plans/` (A14, A19) ---
 
@@ -1529,8 +1575,7 @@ class InstanceProcessTests(BigSourceTestCase):
                     if label == "without_tmp":
                         shutil.rmtree(workdir / ".tmp")
                     self.write_extra_plan(elsewhere, "a", "{}")
-                    subprocess.run(["cmd", "/c", "mklink", "/J", str(workdir / "plans"), str(elsewhere / "plans")],
-                                   check=True, capture_output=True)
+                    make_directory_link(workdir / "plans", elsewhere / "plans")
                     try:
                         with self.assertRaises(CliError) as caught:
                             ui_instance.clean_ui(workdir)
@@ -1543,7 +1588,7 @@ class InstanceProcessTests(BigSourceTestCase):
                         if label == "without_tmp":
                             self.assertFalse((workdir / ".tmp").exists())
                     finally:
-                        os.rmdir(workdir / "plans")
+                        remove_directory_link(workdir / "plans")
 
     def test_clean_errors_exist_in_the_code_and_the_arguments_are_checked_at_the_border(self) -> None:
         with ui_workdir() as workdir:
@@ -1605,7 +1650,7 @@ class DiagnosticLogTests(BigSourceTestCase):
     def junction(link: Path, target: Path) -> None:
         """Junction de verdade (`mklink /J`, sem privilégio) de `link` para o diretório `target`."""
 
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        make_directory_link(link, target)
 
     def test_a14_a_real_ui_start_server_writes_its_lines_to_the_log_file_without_token_or_path(self) -> None:
         """A14 (servidor real por `ui start`/`ui stop`): o stderr é descartado, e a linha do servidor chega ao arquivo."""
@@ -1754,7 +1799,7 @@ class DiagnosticLogTests(BigSourceTestCase):
                     self.assertEqual(sentinel.read_text(encoding="utf-8"), "não tocar")
                     self.assertEqual(other.read_bytes(), b"a" * 64, "o outro arquivo do log foi alterado")
                 finally:
-                    os.rmdir(link)
+                    remove_directory_link(link)
 
     @unittest.skipUnless(WINDOWS, "junction é um recurso do Windows")
     def test_a17_a_tmp_folder_replaced_by_a_junction_receives_no_log(self) -> None:
@@ -1767,7 +1812,7 @@ class DiagnosticLogTests(BigSourceTestCase):
                 ui_server.DiagnosticLog(workdir).write("ui: linha")
                 self.assertEqual(list((elsewhere / ".tmp").iterdir()), [])
             finally:
-                os.rmdir(workdir / ".tmp")
+                remove_directory_link(workdir / ".tmp")
 
     def symlink(self, link: Path, target: Path) -> None:
         """Symlink de arquivo; sem o privilégio do Windows (Modo Desenvolvedor ou administrador) o teste falha, nunca pula."""
@@ -1827,9 +1872,27 @@ class DiagnosticLogTests(BigSourceTestCase):
         e não só o que foi gravado.
         """
 
-        real = ui_server._create_file
         done: list[bool] = []
         opened: list[str] = []
+        if not WINDOWS:
+            # Fora do Windows a abertura é `os.open` pelo nome com `O_NOFOLLOW`: o que se registra é o nome aberto, sempre o
+            # de dentro do trabalho; link no nome nem abre (`ELOOP`) e o hardlink abre e é recusado pelo `st_nlink`.
+            real_open = os.open
+
+            def racing_open(path, flags, *args, **kwargs):
+                is_log = Path(path) == log_path and flags & os.O_APPEND
+                if is_log and not done:
+                    done.append(True)
+                    swap()
+                descriptor = real_open(path, flags, *args, **kwargs)
+                if is_log:
+                    opened.append(os.path.normcase(str(Path(os.path.abspath(path)).parent.resolve() / Path(path).name)))
+                return descriptor
+
+            with patch.object(ui_server.os, "open", racing_open):
+                yield opened
+            return
+        real = ui_server._create_file
 
         def racing(path: Path, access: int, flags: int) -> int | None:
             is_log = Path(path) == log_path
@@ -1876,7 +1939,8 @@ class DiagnosticLogTests(BigSourceTestCase):
                 with self.race_open(log_path, swap) as opened:
                     ui_server.DiagnosticLog(workdir).write("ui: linha da corrida")
                 inside = os.path.normcase(str(workdir.resolve()))
-                if kind != "junction":  # pasta sem `BACKUP_SEMANTICS` nem abre: a recusa vem do Windows, sem handle
+                if kind != "junction" and (WINDOWS or kind == "hardlink"):
+                    # Pasta sem `BACKUP_SEMANTICS` nem abre no Windows; fora dele, link no nome também não (`O_NOFOLLOW`).
                     self.assertTrue(opened, "a abertura do log não aconteceu")
                 for target in opened:
                     self.assertTrue(target.startswith(inside), f"um handle apontou para fora do trabalho: {target}")
@@ -1884,10 +1948,10 @@ class DiagnosticLogTests(BigSourceTestCase):
                     self.assertFalse((elsewhere / "nao-existe.txt").exists(), "o symlink pendente criou o alvo fora do trabalho")
                 self.assertEqual(outside.read_text(encoding="utf-8"), "fora")
                 self.assertEqual(sorted(item.name for item in elsewhere.iterdir()), before)
-                if kind == "junction":
+                if kind == "junction" and WINDOWS:
                     os.rmdir(log_path)
                 else:
-                    log_path.unlink()
+                    log_path.unlink()  # fora do Windows a "junction" é symlink de pasta, que sai por unlink
 
     def test_a17_the_log_descriptor_is_closed_even_when_the_write_fails_and_when_the_entry_is_refused(self) -> None:
         """A17: falha na escrita ou entrada recusada não deixam handle aberto (o log segue apagável e gravável depois)."""
@@ -3164,7 +3228,7 @@ class MediaApiTests(BigSourceTestCase):
         state = live.prepare_live(workdir, document, validation, start_s, resolution)
         with live.filter_script(workdir, state) as script:
             arguments = live.stream_arguments(state, script)
-        index = arguments.index("-/filter_complex" if WINDOWS else "-filter_complex")
+        index = arguments.index("-/filter_complex")
         return [*arguments[: index + 1], "<script>", *arguments[index + 2:]]
 
     def test_the_stream_is_the_core_command_of_t1_and_a_valid_fragmented_mp4(self) -> None:
@@ -3183,7 +3247,7 @@ class MediaApiTests(BigSourceTestCase):
                         self.assertEqual(len(self.recorder.arguments) - before, 1)
                         used = self.recorder.arguments[-1]
                         self.assertEqual(Path(used[0]).stem.lower(), "ffmpeg")
-                        index = used.index("-/filter_complex" if WINDOWS else "-filter_complex")
+                        index = used.index("-/filter_complex")
                         self.assertEqual([*used[1: index + 1], "<script>", *used[index + 2:]],
                                          self.expected_arguments(workdir, 2.04, resolution))
                         self.assertTrue(Path(used[index + 1]).parent.name == ".tmp")
@@ -4967,15 +5031,14 @@ class PlanPublicationWithInconsistentCacheTests(UiTestCase):
             preserved = elsewhere / ".tmp" / "preservar.txt"
             preserved.write_bytes(b"preservar")
             junction = workdir / ".tmp" / ui_review.CACHE_DIRECTORY
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(elsewhere / ".tmp")],
-                           check=True, capture_output=True)
+            make_directory_link(junction, elsewhere / ".tmp")
             try:
                 with serving(workdir) as harness:
                     data = harness.client().get("/api/state").json["data"]
                     self.assertEqual((data["state"], data["error"]), ("ready", None))
                 self.assertEqual(preserved.read_bytes(), b"preservar")
             finally:
-                junction.rmdir()
+                remove_directory_link(junction)
 
 
 class ReviewStatusApiTests(UiTestCase):

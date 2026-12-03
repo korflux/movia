@@ -21,12 +21,11 @@ import tempfile
 import unittest
 
 from tests.e2e.test_mvp_flow import PROJECT_ROOT, assert_json_success, run_cli, workspace_tempdir
-from tests.support import require_dependency, require_tools
+from tests.support import CHROME, require_dependency, require_tools
 from tests.test_color_render import invert, write_cube
 from tests.test_ui_server import process_alive, wait_until
 
 PROBE = PROJECT_ROOT / "tests" / "e2e" / "color_probe.mjs"
-CHROME = Path("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")
 NOTICE = "Cor aproximada nesta resolução; use Full para conferir a LUT."
 SOURCE_GRAY = 0x60
 """Cinza uniforme da fonte (RGB 96): invertido vira cerca de 159, bem acima do original no pixel lido pelo canvas."""

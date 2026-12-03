@@ -93,6 +93,7 @@ import base64
 from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import ctypes
+import errno
 from ctypes import wintypes
 from dataclasses import dataclass
 from fractions import Fraction
@@ -506,20 +507,31 @@ def _pin_directory(path: Path) -> Iterator[bool]:
 
     Abre a pasta pelo handle (`_create_file` com `FILE_FLAG_BACKUP_SEMANTICS`, sem `FILE_SHARE_DELETE`): o Windows
     então recusa renomear ou apagar a pasta e qualquer ancestral enquanto o handle vive, o que impede trocá-la por
-    junction depois da prova. O atributo lido no handle denuncia a pasta que já era link. Fora do Windows, ou se a
-    pasta não abre, entrega `False`.
+    junction depois da prova. O atributo lido no handle denuncia a pasta que já era link. Fora do Windows, abre a pasta
+    com `O_DIRECTORY | O_NOFOLLOW` (link no próprio nome é recusado) e confere no descritor que é pasta. Se a pasta não
+    abre, entrega `False`.
 
     ponytail: o handle só prende o que existe quando o bloco abre e dura a gravação de uma linha; a prova dos ancestrais
     (`has_reparse_ancestor`) tem de rodar dentro do bloco, depois do handle, para valer; o `CreateFileW` resolve o
     caminho inteiro e, se um ancestral do trabalho virou junction antes do pin, a abertura segue esse ancestral até uma
     pasta de fora; nada é gravado porque `has_reparse_ancestor` recusa logo depois, e o caso está fora do modelo de
     SEC-01 (que cobre `.tmp`); fechar isso exige abrir cada componente relativo ao handle do anterior (`NtCreateFile`),
-    a fazer se o trabalho puder ficar sob pasta controlada por terceiros. O servidor só roda no Windows, portanto
-    trocar por `O_NOFOLLOW` e `O_DIRECTORY` se houver porta para outro sistema.
+    a fazer se o trabalho puder ficar sob pasta controlada por terceiros.
+    ponytail: fora do Windows o descritor não impede renomear a pasta, então trocar `.tmp` por link entre a prova e a
+    gravação de uma linha não é barrado; a entrada do log continua aberta com `O_NOFOLLOW`, e o risco é o dono do trabalho
+    contra si mesmo; abrir as entradas relativas ao descritor (`dir_fd`) se o trabalho puder ficar sob pasta de terceiros.
     """
 
     if os.name != "nt":
-        yield False
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            yield False
+            return
+        try:
+            yield stat.S_ISDIR(os.fstat(descriptor).st_mode)
+        finally:
+            os.close(descriptor)
         return
     file_list_directory, backup_semantics = 0x1, 0x02000000
     handle = _create_file(path, file_list_directory, backup_semantics)
@@ -547,7 +559,21 @@ def _open_log_entry(path: Path) -> int:
     handle o abre antes de conferir `nNumberOfLinks`) e é recusado sem escrita. Os demais `OSError` (acesso negado,
     violação de compartilhamento) propagam e `DiagnosticLog.write` os descarta junto com a linha.
     Depois de `open_osfhandle` o dono do handle é o descritor (fechado por `os.close`); antes disso, `_close_handle`.
+    Fora do Windows: `O_APPEND | O_NOFOLLOW` (link no nome falha com `ELOOP`) e a mesma conferência no descritor.
     """
+
+    if os.name != "nt":
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise _UnsafeLogEntry("entrada do log é link") from error
+            raise
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(descriptor)
+            raise _UnsafeLogEntry("entrada do log não é arquivo regular com um só link")
+        return descriptor
 
     import msvcrt
 
@@ -680,6 +706,10 @@ class UiServer(ThreadingHTTPServer):
     daemon_threads = True
     # Windows: SO_REUSEADDR deixaria outro processo escutar a mesma porta ao mesmo tempo.
     allow_reuse_address = False
+    # Fila do `listen`. O padrão do `socketserver` é 5: o Windows absorve a rajada acima disso, mas o macOS recusa a
+    # conexão excedente com reset, e a página abre vídeo, áudio, scrub e estado em paralelo (a rajada de áudio do A17
+    # tem 9). A thread por pedido continua sendo o limite real de concorrência; isto só evita o reset na chegada.
+    request_queue_size = 64
 
     def __init__(
         self,

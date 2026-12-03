@@ -1,0 +1,8 @@
+# Digests dourados de grafo com texto embutem o caminho da fonte do Windows
+
+- **Data:** 2026-12-03
+- **Local:** `tests/test_color_preservation.py` (`GOLDEN_DIGESTS`, 17 subtestes de `workflow` e `ramos`) `tests/test_preview_render.py` (`test_full_graph_with_text_is_unchanged_and_preview_scales_the_font`), `tests/test_text_style.py` (`test_a11_without_box_the_graph_and_the_plan_hash_are_the_recorded_ones`, `test_without_style_the_full_graph_is_the_recorded_one`) e `tests/test_loudness.py` (A10 e A12, que passam quando só o caminho da fonte é trocado pelo do Windows); vale para qualquer constante que seja SHA-256 de um `filter_complex` com `drawtext`.
+- **Descrição:** o grafo leva `drawtext=fontfile='<caminho da fonte>'`. No Windows o caminho é `C:\WINDOWS\Fonts\arial.ttf`; no macOS é `/System/Library/Fonts/Supplemental/Arial.ttf`. Trocando só esse caminho no grafo gerado no Mac pelo do Windows, os digests de `preview-janelas`, `preview-plano`, `full-janelas`, `full-plano` e `full-gpu` batem exatamente com os dourados. Os da revisão e do stream seguem o mesmo padrão (não comparei variante a variante).
+- **Impacto:** só nos testes; o grafo é o mesmo, a fonte resolvida é a Arial do sistema. No Mac esses testes não passam por construção.
+- **Sugestão:** normalizar o `fontfile` para um marcador fixo (como já se faz com `src/<id>`, `filter.txt` e `staging.mp4` no comando) antes de calcular o digest; decisão do mantenedor, porque mexe num teste de caracterização que o próprio arquivo diz não poder ser regenerado.
+- **Relação com a tarefa:** apareceu na validação do MovIA no macOS. Não alterei o teste.

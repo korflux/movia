@@ -24,7 +24,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 
-const DEFAULT_CHROME = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+import { DEFAULT_CHROME } from "./cdp.mjs";
+
 const READY_TIMEOUT_MS = 30_000;
 const POLL_MS = 100;
 const MARKER = "movia-loudness-probe";

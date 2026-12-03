@@ -235,13 +235,11 @@ def _manifest_lock(root: Path):
     o padrão da posse da UI-02, com o mesmo `_kernel32`), tomado pela thread no primeiro nível e mantido nos reingressos.
     Vencido `MANIFEST_LOCK_WAIT_S`, ou sem como nomear o trabalho, levanta o erro seguro de reprodução sem entrar: o
     chamador não grava nada (a CLI segue sem registrar o derivado, a interface devolve o erro).
-    ponytail: fora do Windows não há mutex nomeado (a posse da UI-02 também não existe) e vale só a trava de thread; trocar por
-    `fcntl.flock` em arquivo se o suporte a outro sistema entrar.
+    Fora do Windows, o mutex é `flock` exclusivo no arquivo de mesmo nome da pasta privada de travas
+    (`instance.open_posix_lock_file`), conferido a cada `MANIFEST_POSIX_POLL_S` até o mesmo prazo; o kernel o solta se o dono
+    morrer segurando, e o estado em disco segue consistente pelo mesmo motivo do `_WAIT_ABANDONED`.
     """
     with _MANIFEST_LOCK:
-        if not is_windows():
-            yield
-            return
         from . import instance
 
         try:
@@ -255,6 +253,14 @@ def _manifest_lock(root: Path):
                 yield
             finally:
                 held[name] -= 1
+            return
+        if not is_windows():
+            with _posix_manifest_lock(name):
+                held[name] = 1
+                try:
+                    yield
+                finally:
+                    del held[name]
             return
         kernel32 = instance._kernel32()
         handle = kernel32.CreateMutexW(None, False, name)
@@ -271,6 +277,38 @@ def _manifest_lock(root: Path):
                 kernel32.ReleaseMutex(handle)
         finally:
             kernel32.CloseHandle(handle)
+
+
+MANIFEST_POSIX_POLL_S = 0.01
+"""Intervalo entre tentativas de `flock` da trava do manifesto fora do Windows."""
+
+
+@contextmanager
+def _posix_manifest_lock(name: str):
+    """`flock` exclusivo do arquivo da trava nomeada `name`, esperando até `MANIFEST_LOCK_WAIT_S`; senão, erro seguro."""
+    import fcntl
+
+    from . import instance
+
+    try:
+        descriptor = instance.open_posix_lock_file(name, create=True)
+    except OSError as error:
+        raise playback.playback_failed() from error
+    try:
+        deadline = time.monotonic() + MANIFEST_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise playback.playback_failed() from None
+                time.sleep(MANIFEST_POSIX_POLL_S)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 FOREGROUND_SLOT_WAIT_S = 10.0
 """Quanto o trecho do cursor (e o áudio) espera uma vaga quando as três estão com processos que ele não pode
 recolher, o que só acontece enquanto um processo encerrado ainda não devolveu a sua; passado o prazo é erro."""
