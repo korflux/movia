@@ -1,13 +1,13 @@
 // Roteiro de captura das imagens do README na interface de revisão real, chamado por `scripts/readme_media.py`.
 //
 // Uso: node scripts/readme_media.mjs --url <url com token> --out <pasta> [--chrome <caminho>]
-// Saída: PNGs `montagem`, `trecho`, `aprovacao`, `fonte` e `vertical` em `--out`, os quadros do GIF em `--out/gif/`
+// Saída: PNGs `montagem`, `trecho`, `aprovacao`, `pedidos`, `fonte` e `vertical` em `--out`, os quadros do GIF em `--out/gif/`
 // (`quadro-NNNN.png`) e `--out/gif/quadros.txt` no formato do demuxer concat do FFmpeg, com a duração real de cada
 // quadro; em stdout, `{ok: true, shots, frames, retries, console}` ou `{ok: false, error}` com exit 1.
 //
 // Decisões:
 // - A página é a real servida por `ui start`; nada é simulado. A jornada usa os atalhos e botões do humano (I e O,
-//   setas, espaço, `#panel-toggle`, `#btn-approve`), e o diálogo de aprovação é só aberto e cancelado, nunca confirmado.
+//   botão direito, setas, espaço, `#panel-toggle`, `#btn-approve`), e o diálogo de aprovação é só aberto e cancelado, nunca confirmado.
 // - Chrome headless e CDP vêm de `tests/e2e/cdp.mjs`, a mesma base da sonda de layout.
 // - Os quadros do GIF são capturas seguidas com o relógio real entre elas: a duração vai para `quadros.txt` e o GIF
 //   anda na velocidade em que a interface respondeu, sem acelerar nem inventar quadro.
@@ -31,6 +31,7 @@ const KEYS = {
   i: { code: "KeyI", keyCode: 73 },
   o: { code: "KeyO", keyCode: 79 },
   Escape: { code: "Escape", keyCode: 27 },
+  Enter: { code: "Enter", keyCode: 13 },
 };
 
 /** Lê `--nome valor` de argv; `--url` e `--out` são obrigatórios. */
@@ -90,6 +91,25 @@ async function main() {
         await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
       }
     };
+    // Botão direito real (pressionar e soltar) no ponto da página: é o que dispara o `contextmenu` da timeline.
+    const rightClick = async (x, y) => {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await client.send("Input.dispatchMouseEvent", { type, x, y, button: "right", buttons: 2, clickCount: 1 });
+      }
+    };
+    // Pedido pelo menu do botão direito: "Alterar…" com a nota digitada (Enter adiciona) ou "Excluir".
+    const request = async (x, y, note = null) => {
+      await rightClick(x, y);
+      await waitFor(() => evaluate(`document.querySelector('.ctx-change') !== null`), READY_TIMEOUT_MS, "o menu de pedidos abrir");
+      if (note === null) {
+        await evaluate(`document.querySelector('.ctx-delete').click(); true`);
+        return;
+      }
+      await evaluate(`document.querySelector('.ctx-change').click(); true`);
+      await waitFor(() => evaluate(`document.activeElement?.id === 'ctx-note-input'`), READY_TIMEOUT_MS, "o campo do pedido");
+      await client.send("Input.insertText", { text: note });
+      await press("Enter");
+    };
     // A imagem está pronta quando o indicador de carga sumiu e dois quadros de animação foram pintados.
     const settle = async (extraMs = 600) => {
       await waitFor(
@@ -112,7 +132,10 @@ async function main() {
         await sleep(3000);
         await settle(1500);
       }
-      if (await failed()) throw new Error(`o player não preparou a reprodução em ${step}`);
+      if (await failed()) {
+        const shown = await evaluate(`document.getElementById('player-error').textContent.replace(/\\s+/g, ' ').trim()`);
+        throw new Error(`o player não preparou a reprodução em ${step}: ${shown}`);
+      }
     };
     // Grava quadros do GIF por `durationMs`, cada um com o tempo real até o próximo.
     let last = null;
@@ -208,7 +231,20 @@ async function main() {
     await evaluate(`document.getElementById('approve-cancel').click(); true`);
     await record(500);
 
-    // 5. Fonte: a fonte `fala` inteira, com o uso dela na montagem (claro: usado; escuro: descartado).
+    // 5. Pedidos: dois pedidos pelo botão direito (alterar o b-roll 4, excluir o último letreiro) e a aba "Pedidos". As
+    // coordenadas são as dos blocos na timeline desta montagem, em WIDTH x HEIGHT com o painel aberto.
+    await press("Escape");
+    await settle(300);
+    await request(1020, 731, "Trocar por uma tomada mais aberta da cidade");
+    await settle(300);
+    await request(1290, 673);
+    await evaluate(`document.getElementById('tab-requests').click(); true`);
+    await waitFor(() => evaluate(`document.querySelectorAll('#requests-list li').length === 2`), READY_TIMEOUT_MS, "os dois pedidos na lista");
+    await settle(400);
+    await shot("pedidos");
+    await evaluate(`document.getElementById('tab-range').click(); true`);
+
+    // 6. Fonte: a fonte `fala` inteira, com o uso dela na montagem (claro: usado; escuro: descartado).
     const mode = (value) => evaluate(`document.querySelector('#mode-group input[value=${value}]').click(); true`);
     await panelOpen(false);
     await mode("source");
@@ -219,7 +255,7 @@ async function main() {
     await settle(1500);
     await shot("fonte");
 
-    // 6. Vertical: o plano `shorts` (9:16) pelo seletor de planos, numa página recarregada na Montagem. Trocar de plano
+    // 7. Vertical: o plano `shorts` (9:16) pelo seletor de planos, numa página recarregada na Montagem. Trocar de plano
     // no fim da jornada longa deixava o player em erro com cache frio (ver o registro citado em `recover`).
     await mode("assembly");
     await load(options.url);
@@ -235,6 +271,8 @@ async function main() {
       READY_TIMEOUT_MS,
       "o plano shorts carregar na Montagem",
     );
+    // Painel fechado: a partir de 1280 px o palco 9:16 vira a coluna da direita e a timeline ocupa a esquerda (2.26.0).
+    await panelOpen(false);
     await settle(1500);
     await press("Home");
     await press("ArrowRight", 45);
