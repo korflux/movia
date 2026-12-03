@@ -66,9 +66,11 @@ O instalador é `scripts/install.sh`, com os mesmos modos (`--install`, `--insta
 passado em `--python-path`). O `ffmpeg` padrão do Homebrew não tem `drawtext` nem `zscale`:
 use `ffmpeg-full` e copie-o para `.tools/ffmpeg` com `--install-ffmpeg`, apontando para a
 pasta `bin` dele no Cellar. A suíte de testes usa o `ffmpeg` do PATH: ponha
-`/opt/homebrew/opt/ffmpeg-full/bin` antes do Homebrew (é keg-only). Repositório e trabalhos não devem ficar em pasta sincronizada
-pelo iCloud Drive (Mesa e Documentos), que cria um segundo link físico nos arquivos e faz o
-editor recusar o cache da revisão.
+`/opt/homebrew/opt/ffmpeg-full/bin` antes do Homebrew (é keg-only). Repositório e trabalhos
+não devem ficar em pasta acompanhada por serviço de sincronização ou backup (o backup de Mesa
+e Documentos do Google Drive foi o caso medido): ele cria um segundo link físico em cada
+arquivo novo e faz o editor recusar o cache da revisão. Se a revisão falhar com cache
+inseguro, confira isso antes de qualquer outra causa.
 
 ## Verificar antes do primeiro trabalho
 
