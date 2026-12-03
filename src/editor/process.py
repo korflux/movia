@@ -167,3 +167,69 @@ def stream_pcm(
                 pass
         if reader is not None:
             reader.join(timeout=1)
+
+
+CONCURRENT_POLL_S = 0.2
+"""Intervalo com que `run_tools_concurrently` confere os processos, o pedido de cancelamento e o prazo."""
+
+
+def run_tools_concurrently(
+    tool: str,
+    argument_lists: Sequence[Sequence[str]],
+    *,
+    timeout_seconds: float,
+    cancel: threading.Event | None = None,
+) -> list[int]:
+    """Executa a mesma ferramenta várias vezes ao mesmo tempo, sem shell, e devolve o código de saída de cada uma.
+
+    Feito para o render da full em trechos (`render/chunks.py`): o primeiro processo que sai com erro encerra os demais
+    (eles voltam com código diferente de zero), porque o resultado só vale com todos os trechos. `cancel` encerra todos
+    por pedido de quem chamou (falha do áudio, que roda em paralelo), e o prazo único encerra todos e levanta
+    `ProcessExecutionError(timed_out=True)`. Saída e erro vão para o nulo, como no `run_tool`, cujo stderr ninguém lê; em
+    qualquer desfecho, inclusive exceção, nenhum processo fica vivo.
+    """
+
+    executable = _resolve_tool(tool)
+    children: list[subprocess.Popen[bytes]] = []
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        for arguments in argument_lists:
+            children.append(
+                subprocess.Popen(
+                    [str(executable), *(str(argument) for argument in arguments)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                )
+            )
+        while True:
+            codes = [child.poll() for child in children]
+            if all(code is not None for code in codes):
+                return [int(code) for code in codes if code is not None]
+            if any(code not in (None, 0) for code in codes) or (cancel is not None and cancel.is_set()):
+                _kill_all(children)
+                return [int(child.returncode if child.returncode is not None else -1) for child in children]
+            if time.monotonic() >= deadline:
+                raise ProcessExecutionError(tool, timed_out=True)
+            time.sleep(CONCURRENT_POLL_S)
+    except OSError as error:
+        raise ProcessExecutionError(tool) from error
+    finally:
+        _kill_all(children)
+
+
+def _kill_all(children: Sequence[subprocess.Popen[bytes]]) -> None:
+    """Encerra os processos ainda vivos e espera cada um sair, sem deixar órfãos."""
+
+    for child in children:
+        if child.poll() is None:
+            try:
+                child.kill()
+            except OSError:
+                pass
+    for child in children:
+        try:
+            child.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass

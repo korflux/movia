@@ -105,7 +105,7 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertEqual(payload["ok"], True)
         self.assertEqual(payload["schema_version"], 1)
         self.assertEqual(payload["command"], "capabilities")
-        self.assertEqual(data["cli_version"], "2.24.0")
+        self.assertEqual(data["cli_version"], "2.26.0")
         for key in (
             "system",
             "dependencies",
@@ -383,7 +383,7 @@ class CapabilitiesTests(unittest.TestCase):
         with workspace_tempdir() as root:
             data = collect_capabilities(root)
         color = data["plan"]["color"]
-        self.assertEqual(data["cli_version"], "2.24.0")
+        self.assertEqual(data["cli_version"], "2.26.0")
         self.assertEqual(color["input_lut"]["field"], "sources[].input_lut")
         self.assertEqual(color["look"]["field"], "segments[].video.look")
         self.assertEqual(color["look"]["fields"], sorted(plan_schema.LOOK_FIELDS))
@@ -767,11 +767,11 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertIs(ducking["validate_reads_analysis"], False)
 
     def test_version_is_2_13_0_in_the_package_metadata_and_in_the_cli(self) -> None:
-        """Versão minor vigente igual no pacote, CLI e inventário: 2.24.0 (proxy das camadas com alfa e quadro de plano longo; antes, 2.23.1, correções da revisão)."""
+        """Versão minor vigente igual no pacote, CLI e inventário: 2.26.0 (tela cheia do palco e plano 9:16 com o palco à direita; antes, 2.25.0, full em trechos paralelos)."""
 
         metadata = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["project"]["version"], "2.24.0")
-        self.assertEqual(CLI_VERSION, "2.24.0")
+        self.assertEqual(metadata["project"]["version"], "2.26.0")
+        self.assertEqual(CLI_VERSION, "2.26.0")
         self.assertEqual(metadata["project"]["version"], CLI_VERSION)
         with workspace_tempdir() as root:
             data = collect_capabilities(root)

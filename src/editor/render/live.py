@@ -67,7 +67,13 @@ from .. import dependencies, process
 from ..contracts import EXIT_CODES, CliError
 from ..plan.schema import MAX_MAX_FULL_WIDTH
 from ..workdir import PreviewLayout, _ensure_directory, resolve_plan, validate_workdir
-from .ffmpeg_graph import FfmpegGraph, batched_audio_inputs, build_ffmpeg_graph, build_review_audio_graph
+from .ffmpeg_graph import (
+    FfmpegGraph,
+    batched_audio_inputs,
+    build_ffmpeg_graph,
+    build_review_audio_graph,
+    timeline_frame_rate,
+)
 from .preview import (
     _build_ffmpeg_arguments,
     _cleanup_filter_script,
@@ -324,10 +330,14 @@ def _without_audio(document: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def review_frame_rate(document: Mapping[str, Any], validation: Mapping[str, Any]) -> Fraction:
-    """Usa a razão original da primeira fonte; ausência real mantém o fallback de 25 fps."""
+    """Usa a razão original da primeira fonte (`timeline_frame_rate`, a grade da full); ausência real mantém 25 fps.
+
+    Taxa marcada como inválida, ou ausente numa fonte que informa `video_frame_rate`, é `MEDIA_UNSUPPORTED`.
+    """
 
     first = str(document["segments"][0]["video"]["source_id"])
-    rate, invalid = validation.get("_video_frame_rates", {}).get(first, (None, False))
+    rate = timeline_frame_rate(document, validation)
+    _, invalid = validation.get("_video_frame_rates", {}).get(first, (None, False))
     record = next(item for item in validation["sources"] if str(item["id"]) == first)
     if invalid or (rate is None and record.get("video_frame_rate") is not None):
         raise _error("MEDIA_UNSUPPORTED", "A taxa de quadros da fonte é inválida.", EXIT_CODES["MEDIA"])

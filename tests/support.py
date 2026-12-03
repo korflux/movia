@@ -86,6 +86,40 @@ def with_rounded_layer_placement(filter_complex: str) -> str:
     return _LAYER_FLOOR_PLACEMENT.sub(lambda match: f"{match.group(1)}round({match.group(2)},", filter_complex)
 
 
+# --- Grafo anterior à grade de quadros do plano na full, na preview e no ao vivo (2.25.0) -------------------------
+
+_FRAME_GRID_CHAIN = re.compile(
+    r";\[v(\d+)\]setpts=PTS\+[^,;]+/TB,fps=fps=\d+/\d+:eof_action=pass,tpad=stop_mode=clone:stop=1,"
+    r"trim=start_pts=\d+:end_pts=\d+,setpts=PTS-STARTPTS\[vgrid\1\]"
+)
+_GRID_LABEL = re.compile(r"\[vgrid(\d+)\]")
+_BASE_PAD = re.compile(r",tpad=stop_mode=clone:stop=1(?=[^;]*\[v\d+base\])")
+_BACKGROUND = re.compile(r"(color=c=black:s=\d+x\d+:r=([0-9.]+):d=)([0-9.]+)")
+
+
+def _legacy_background(match: re.Match[str]) -> str:
+    """Canvas preto de `motion`/`reframe` com a duração de antes da folga de 2 quadros (`BACKGROUND_SLACK_FRAMES`)."""
+
+    duration = float(match.group(3)) - 2 / float(match.group(2))
+    number = f"{duration:.6f}".rstrip("0").rstrip(".") or "0"
+    return f"{match.group(1)}{number}"
+
+
+def without_frame_grid(filter_complex: str) -> str:
+    """Texto do grafo da full e da preview como era até a 2.24.0: sem a grade de quadros do plano.
+
+    A 2.25.0 põe cada segmento nas vagas do plano (`ffmpeg_graph._frame_grid_chain`, que acrescenta a cadeia `vgrid{i}`
+    depois de `v{i}` e o `concat` passa a ler `vgrid{i}`), o quadro clonado na base de `motion` e `reframe` e 2 quadros de
+    folga no canvas preto deles. Só vale para grafos sem janela de tempo; os da revisão já tinham a grade. Os goldens de
+    versões anteriores comparam este texto; `tests/test_full_grid.py` e `tests/test_full_chunks.py` provam a grade.
+    """
+
+    legacy = _FRAME_GRID_CHAIN.sub("", filter_complex)
+    legacy = _GRID_LABEL.sub(lambda match: f"[v{match.group(1)}]", legacy)
+    legacy = _BASE_PAD.sub("", legacy)
+    return _BACKGROUND.sub(_legacy_background, legacy)
+
+
 WORKFLOW_TEXT_WRAP = ("Para\nty", "Par\naty")
 """Quebra do texto "Paraty" do fixture `workflow` numa caixa de 320 px: pela largura real dos glifos (2.17.0) e pela
 largura média de 0,6 em de antes. Em 320 px a palavra não cabe numa linha com nenhuma das regras."""

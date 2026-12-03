@@ -3,7 +3,8 @@
 //
 // Uso: node layout_probe.mjs --url <url com token> --cases <largura:open|closed,...> [--height <px>]
 //        [--chrome <caminho>] [--shots <pasta>]
-// Saída: um objeto JSON em stdout, `{ok: true, cases: [...], console: [...]}` com as medidas de cada caso e os
+// Saída: um objeto JSON em stdout, `{ok: true, cases: [...], console: [...]}` com as medidas de cada caso (transporte,
+// painel, palco, timeline e a proporção de `<html data-aspect>`) e os
 // erros e avisos do console, ou `ok: false` com `error` e exit 1. Com `--shots`, cada caso grava `<largura>-<estado>.png` na pasta.
 //
 // Decisões:
@@ -74,6 +75,9 @@ const MEASURE = `(() => {
     pageScrollWidth: document.documentElement.scrollWidth,
     panelAttribute: document.getElementById('app').dataset.panel,
     panel: panelShown ? rectOf(panel) : null,
+    aspect: document.documentElement.dataset.aspect ?? null,
+    stage: rectOf(document.getElementById('stage')),
+    timeline: rectOf(document.getElementById('timeline')),
     transport: rectOf(transport),
     transportOverflows: transport.scrollWidth > transport.clientWidth,
     tcTotalText: tcTotal.textContent,

@@ -22,6 +22,7 @@ from ..workdir import (
     publish_full_atomic,
     relative_artifact_path,
 )
+from .chunks import ChunkedRenderUnavailable, plan_chunks, render_full_in_chunks
 from .loudness import measure_timeline
 from .preview import (
     DEFAULT_QUALITY,
@@ -43,11 +44,14 @@ def render_full(
     aprovação que o libera e a `full.mp4` publicada são sempre os da mesma pasta, e outro plano nunca é
     lido nem gravado.
 
-    O render em si (janelas de decode, fallback, validação e publicação) é o mesmo corpo
-    da preview, `_render_artifact`; aqui ficam só a aprovação, o perfil final e a normalização.
+    O render sai em trechos paralelos (`render/chunks.py`, 2.25.0) quando a timeline permite; senão, ou se os trechos
+    falham em todos os modos de aceleração, pelo mesmo corpo da preview, `_render_artifact` (janelas de decode, fallback,
+    validação e publicação). `data.decode.chunks` diz quantos processos de vídeo publicaram a full (1 no render único).
+    Aqui ficam a aprovação, o perfil final, a normalização e a escolha do caminho.
 
-    Com `audio_processing.normalize_loudness` ligado, antes do render `measure_timeline` (`render/loudness.py`; decisões
-    2 a 4 da phase 15) obtém o ganho estático que leva a sonoridade integrada ao alvo: reaproveita o ganho válido do
+    Com `audio_processing.normalize_loudness` ligado, `measure_timeline` (`render/loudness.py`; decisões 2 a 4 da phase 15;
+    antes do render único, ou em paralelo com o vídeo dos trechos) obtém o ganho estático que leva a sonoridade integrada
+    ao alvo: reaproveita o ganho válido do
     cache da revisão ou, sem ele, mede o áudio codificado em malha fechada e o registra. O ganho entra no grafo da
     full e a sonoridade (a medida na malha ou a guardada no cache) volta em `data.audio.loudness`, com o aviso quando
     fica a mais de 1 LU do alvo; sem normalização o campo não existe e o grafo é o de antes. Como o ganho, o
@@ -91,21 +95,52 @@ def render_full(
         int(validation["profile"]["full_height"]),
         "full",
     )
-    gain = measure_timeline(document, validation, layout)
-    metadata, used_accel, decode = _render_artifact(
-        document,
-        validation,
-        layout,
-        canvas_width=canvas_width,
-        canvas_height=canvas_height,
-        accel=accel,
-        publish=publish_full_atomic,
-        max_dimension=None,
-        artifact_name="full",
-        quality=quality,
-        audio_bitrate=FULL_AUDIO_BITRATE,
-        audio_gain_db=None if gain is None else gain.gain_db,
-    )
+    # Trechos paralelos (2.25.0, `render/chunks.py`): o vídeo em até `MAX_PARALLEL_CHUNKS` processos com emendas em
+    # cortes e o áudio numa passada só, medida e codificada enquanto o vídeo roda. Sem trechos possíveis (timeline curta,
+    # sem taxa de quadros, `profile.filter`) ou se eles falham em todos os modos, a full sai pelo render num processo só,
+    # o de sempre. Os dois caminhos publicam os mesmos quadros crus (grade do plano) e o mesmo áudio do plano.
+    chunks = plan_chunks(document, validation)
+    measured: list[Any] = []
+
+    def gain_once() -> Any:
+        if not measured:
+            measured.append(measure_timeline(document, validation, layout))
+        return measured[0]
+
+    decode: dict[str, Any] | None = None
+    if chunks is not None:
+        try:
+            metadata, used_accel, decode, gain = render_full_in_chunks(
+                document,
+                validation,
+                layout,
+                chunks,
+                canvas_width=canvas_width,
+                canvas_height=canvas_height,
+                accel=accel,
+                quality=quality,
+                measure_gain=gain_once,
+                publish=publish_full_atomic,
+            )
+        except ChunkedRenderUnavailable:
+            decode = None
+    if decode is None:
+        gain = gain_once()
+        metadata, used_accel, decode = _render_artifact(
+            document,
+            validation,
+            layout,
+            canvas_width=canvas_width,
+            canvas_height=canvas_height,
+            accel=accel,
+            publish=publish_full_atomic,
+            max_dimension=None,
+            artifact_name="full",
+            quality=quality,
+            audio_bitrate=FULL_AUDIO_BITRATE,
+            audio_gain_db=None if gain is None else gain.gain_db,
+        )
+        decode = {**decode, "chunks": 1}
 
     return {
         "artifact_path": str(layout.destination),

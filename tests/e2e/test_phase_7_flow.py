@@ -155,7 +155,7 @@ class ReviewInterfaceFlowTests(unittest.TestCase):
         capabilities = self.capabilities()
         interface = capabilities["operations"]["ui"]
         approve_contract = capabilities["operations"]["approve"]
-        self.assertEqual(capabilities["cli_version"], "2.24.0")
+        self.assertEqual(capabilities["cli_version"], "2.26.0")
 
         with workspace_tempdir("phase-7") as workdir:
             self.addCleanup(self.stop_interface, workdir)

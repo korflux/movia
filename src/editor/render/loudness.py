@@ -323,7 +323,7 @@ def _mix_arguments(
 
 
 def _processing_arguments(
-    mix: Path, validation: Mapping[str, Any], gain_db: float, *, measured: bool, true_peak: bool = True
+    mix: Path, validation: Mapping[str, Any], gain_db: float | None, *, measured: bool, true_peak: bool = True
 ) -> list[str]:
     """Entrada (o mix gravado) e o grafo do ganho e do limiter do plano, até o `-map` da saída, inclusive.
 
@@ -427,6 +427,36 @@ def measure_mix(
     return _parse_report(run([*arguments, "-f", "null", os.devnull], duration), true_peak=true_peak)
 
 
+def encoded_audio_arguments(
+    validation: Mapping[str, Any], mix: Path, gain_db: float | None, destination: Path
+) -> list[str]:
+    """Comando que leva o mix gravado (`render_mix`) ao áudio entregue: ganho, limiter do plano e AAC 192k em MP4.
+
+    Fonte única do áudio codificado: a medição em malha fechada (`measure_encoded_audio`) e a full em trechos
+    (`render/chunks.py`, que junta este arquivo ao vídeo sem recodificar) usam o mesmo comando, então a sonoridade medida
+    é a do áudio publicado. `gain_db` `None` (sem normalização) deixa só o limiter do plano.
+    """
+
+    duration = float(validation["timeline"]["duration_seconds"])
+    return [
+        *_processing_arguments(mix, validation, gain_db, measured=False),
+        "-map_metadata",
+        "-1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        FULL_AUDIO_BITRATE,
+        "-ar",
+        str(MIXED_AUDIO_RATE_HZ),
+        "-t",
+        _number(duration),
+        "-f",
+        "mp4",
+        "-y",
+        str(destination),
+    ]
+
+
 def measure_encoded_audio(
     validation: Mapping[str, Any],
     layout: PreviewLayout | FullLayout,
@@ -447,26 +477,7 @@ def measure_encoded_audio(
     staging: Path | None = None
     try:
         staging = _create_staging_file(layout, "loudness")
-        run(
-            [
-                *_processing_arguments(mix, validation, gain_db, measured=False),
-                "-map_metadata",
-                "-1",
-                "-c:a",
-                "aac",
-                "-b:a",
-                FULL_AUDIO_BITRATE,
-                "-ar",
-                str(MIXED_AUDIO_RATE_HZ),
-                "-t",
-                _number(duration),
-                "-f",
-                "mp4",
-                "-y",
-                str(staging),
-            ],
-            duration,
-        )
+        run(encoded_audio_arguments(validation, mix, gain_db, staging), duration)
         report = run(
             [
                 "-hide_banner",

@@ -153,10 +153,11 @@ const CONTRACT = {
 // que o Esc), entre a timeline e a cópia manual. Na A2 (P1) o palco ganhou "Voltar para a montagem" na faixa de origem
 // da fonte, antes do seletor de fontes. Na A3 (P6) o painel ganhou as abas Trecho e Pedidos (só a escolhida entra no Tab)
 // e os botões da aba Pedidos.
+// 2026-12-02 (P8, tela cheia): `fs-exit` abre o palco (visível só na tela cheia) e `btn-fullscreen` fecha o transporte.
 const TAB_ORDER = [
-  'plan-select', 'radio:mode', 'btn-approve', 'panel-toggle', 'source-origin-back', 'source-select', 'player-retry',
+  'plan-select', 'radio:mode', 'btn-approve', 'panel-toggle', 'fs-exit', 'source-origin-back', 'source-select', 'player-retry',
   'btn-cut-prev', 'btn-frame-prev', 'btn-play', 'btn-frame-next', 'btn-cut-next', 'btn-play-selection', 'radio:speed',
-  'btn-volume', 'volume', 'zoom', 'zoom-fit', 'tl-canvas', 'tab-range', 'panel-clear', 'manual-text', 'btn-copy',
+  'btn-volume', 'volume', 'btn-fullscreen', 'zoom', 'zoom-fit', 'tl-canvas', 'tab-range', 'panel-clear', 'manual-text', 'btn-copy',
   'btn-copy-requests', 'btn-clear-requests',
   'dialog/approve-cancel', 'dialog/approve-confirm',
 ];

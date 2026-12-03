@@ -109,8 +109,13 @@ class ReviewZoomFramesTests(unittest.TestCase):
                 target.write_bytes(encoded)
                 ReviewManager._validate_video(target, state)
 
-    def test_a18_preview_e_full_mantem_os_quadros_da_2_11_0(self) -> None:
-        """A18: o grafo da full e da preview do mesmo plano não ganha `tpad` (só o ramo da revisão tem origem de fonte)."""
+    def test_a18_preview_full_e_revisao_seguem_a_mesma_grade_com_o_quadro_clonado_na_base(self) -> None:
+        """A18 (2.25.0): full, preview e revisão põem o mesmo `tpad` na base do segmento com zoom e seguem a grade do plano.
+
+        Até a 2.24.0 só a revisão tinha o `tpad` e a full concatenava sem grade (RENDER-09). Desde a 2.25.0 a full e a
+        preview também seguem a grade de quadros do plano (`ffmpeg_graph._frame_grid_chain`), então o segmento com zoom
+        ocupa as mesmas vagas, com a mesma reposição do quadro que o `overlay` deixava de entregar.
+        """
 
         from editor.render.ffmpeg_graph import build_ffmpeg_graph
 
@@ -119,12 +124,15 @@ class ReviewZoomFramesTests(unittest.TestCase):
                 self._make_source(root / "sources" / "main.mp4")
                 (root / "plan.json").write_text(json.dumps(build_plan(variant)), encoding="utf-8")
                 document, validation = load_validated_plan(root)
-                for windows in (False, True):
-                    graph = build_ffmpeg_graph(document, validation, canvas_width=160, canvas_height=90, windows=windows)
-                    self.assertNotIn("tpad", graph.filter_complex)
                 review = live.prepare_review_video(root, document, validation, 205, 10, "full")
-                base_chain = review.graph.filter_complex.split(f"[v{ZOOMED}base]")[0].split(";")[-1]
-                self.assertIn("tpad=stop_mode=clone:stop=1", base_chain)
+                for graph in (
+                    *(build_ffmpeg_graph(document, validation, canvas_width=160, canvas_height=90, windows=windows)
+                      for windows in (False, True)),
+                    review.graph,
+                ):
+                    base_chain = graph.filter_complex.split(f"[v{ZOOMED}base]")[0].split(";")[-1]
+                    self.assertIn("tpad=stop_mode=clone:stop=1", base_chain)
+                    self.assertIn(f"[vgrid{ZOOMED}]", graph.filter_complex)
 
 
 if __name__ == "__main__":

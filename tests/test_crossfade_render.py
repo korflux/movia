@@ -27,7 +27,7 @@ from uuid import uuid4
 from editor.plan.validation import load_validated_plan
 from editor.render import live
 from editor.render.ffmpeg_graph import build_ffmpeg_graph, build_review_audio_graph
-from tests.support import remove_tree, require_tools, without_position_retiming
+from tests.support import remove_tree, require_tools, without_frame_grid, without_position_retiming
 from tests.test_full_render import approve_workflow, run_module
 from tests.test_loudness import ebur128_metrics
 
@@ -190,11 +190,11 @@ def digest(text: str) -> str:
 def graph_digest(graph: object) -> str:
     """Hash do grafo inteiro (filtro, rótulos, entradas e janelas), na mesma forma do golden.
 
-    O filtro entra sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`), a única
-    mudança de texto desde o golden; as amostras são as mesmas (`tests/test_audio_tracks_render.py`).
+    O filtro entra sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`) e sem a grade
+    de quadros do plano da 2.25.0 (`without_frame_grid`), as únicas mudanças de texto desde o golden; as amostras são as mesmas (`tests/test_audio_tracks_render.py`).
     """
 
-    legacy = dataclasses.replace(graph, filter_complex=without_position_retiming(graph.filter_complex))  # type: ignore[type-var]
+    legacy = dataclasses.replace(graph, filter_complex=without_position_retiming(without_frame_grid(graph.filter_complex)))  # type: ignore[type-var]
     return digest(json.dumps(dataclasses.asdict(legacy), sort_keys=True, default=str))
 
 

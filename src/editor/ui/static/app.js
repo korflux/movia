@@ -10,6 +10,7 @@
 //   sources    modo Fonte: alternância, lista de fontes e a ida e volta entre fonte e montagem
 //   approval   aprovação da versão exibida: botão, popup, selo e recusa por mudança (F8, T6)
 //   plans      seletor de plano da barra superior: a raiz e os planos de `plans/`, por página (phase 12)
+//   fullscreen tela cheia do palco (P8): faixas sobre a imagem, barra da montagem e tecla F (por shortcuts)
 // Aqui só se liga o que depende do nome do trabalho (restaurar as preferências salvas, como resolução e velocidade, e
 // montar o seletor de resolução) e se inicia a recarga.
 
@@ -20,6 +21,7 @@ import * as player from "./player.js";
 import "./selection.js";
 import { initPanelLayout } from "./panel.js";
 import "./sources.js";
+import "./fullscreen.js";
 import "./timeline.js";
 import "./shortcuts.js";
 import { startReload } from "./reload.js";

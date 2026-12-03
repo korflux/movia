@@ -36,7 +36,7 @@ from editor.render.ffmpeg_graph import build_ffmpeg_graph
 from editor.render.full import render_full
 from editor.render.preview import render_preview
 from editor.plan.validation import load_validated_plan
-from tests.support import remove_tree, require_tools
+from tests.support import remove_tree, require_tools, without_frame_grid
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -818,7 +818,11 @@ class HevcStreamSelectionTests(HevcFixtureCase):
             )
 
     def test_graph_is_the_same_for_hevc_and_h264_sources(self) -> None:
-        """O `filter_complex` não depende do codec: a conversão para 8 bits é o `format=yuv420p` que já existia."""
+        """O `filter_complex` não depende do codec: a conversão para 8 bits é o `format=yuv420p` que já existia.
+
+        As duas fontes têm taxas diferentes (30 e 29,97 qps), que desde a 2.25.0 entram na grade de quadros do plano; a
+        comparação é feita sem a grade (`without_frame_grid`), e a taxa de cada uma é conferida à parte.
+        """
 
         with workspace_tempdir() as workdir:
             (workdir / "sources").mkdir()
@@ -832,7 +836,9 @@ class HevcStreamSelectionTests(HevcFixtureCase):
                 graphs[name] = build_ffmpeg_graph(
                     document, validation, canvas_width=profile["full_width"], canvas_height=profile["full_height"]
                 ).filter_complex
-        self.assertEqual(graphs["h264"], graphs["hevc"])
+        self.assertEqual(without_frame_grid(graphs["h264"]), without_frame_grid(graphs["hevc"]))
+        self.assertIn("fps=fps=30/1:", graphs["h264"])
+        self.assertIn("fps=fps=30000/1001:", graphs["hevc"])
         self.assertIn("format=yuv420p", graphs["hevc"])
 
 
@@ -894,12 +900,12 @@ class HevcDecodeWindowTests(HevcFixtureCase):
                 self.assertEqual(preview["decode"], {"windowed": True, "inputs": 2, "sources": ["a"]})
                 approve_workdir(workdir)
                 windowed = render_full(workdir)
-                self.assertEqual(windowed["decode"], {"windowed": True, "inputs": 2, "sources": ["a"]})
+                self.assertEqual(windowed["decode"], {"windowed": True, "inputs": 2, "sources": ["a"], "chunks": 1})
                 windowed_md5 = output_framemd5(workdir / "full.mp4")
                 self.assertGreater(len(windowed_md5.splitlines()), 90)
                 with windows_disabled():
                     plain = render_full(workdir)
-                self.assertEqual(plain["decode"], {"windowed": False, "inputs": 1, "sources": []})
+                self.assertEqual(plain["decode"], {"windowed": False, "inputs": 1, "sources": [], "chunks": 1})
                 self.assertEqual(windowed_md5, output_framemd5(workdir / "full.mp4"))
                 video = probe_stream(workdir / "full.mp4", "v:0")
                 self.assertEqual((video["codec_name"], video["pix_fmt"]), ("h264", "yuv420p"))

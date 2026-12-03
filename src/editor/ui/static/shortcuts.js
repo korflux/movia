@@ -1,7 +1,8 @@
 // Atalhos de teclado no padrão do Premiere (spec, suposição 12; design, "Acessibilidade").
 //
 // Espaço = play/pausa; ← → = quadro; ↑ ↓ = corte anterior/seguinte; I e O = início e fim da seleção; Esc =
-// limpa a seleção; `\` = painel; Ctrl+Shift+C = copiar o trecho; Home/End = início e fim; M = mudo; V = velocidade
+// limpa a seleção; `\` = painel; Ctrl+Shift+C = copiar o trecho; Home/End = início e fim; M = mudo; F = tela cheia do
+// palco (fullscreen.js; na tela cheia o Esc é do navegador e sai dela); V = velocidade
 // (1x, 1,5x, 2x e de volta a 1x; só vale na Montagem, no modo Fonte o player explica e mantém 1x). Valem igual
 // nos dois modos (Montagem e Fonte): os módulos de baixo leem o tempo, a taxa e a seleção do modo que está na tela.
 // Fora Ctrl+Shift+C (tratado antes), o `keydown` abaixo descarta teclas com Shift, Ctrl, Alt ou Meta, então o
@@ -14,6 +15,7 @@
 // Campo de texto e `<select>` sempre ficam com a tecla. Com um popup modal aberto (a aprovação) nenhum atalho
 // da edição vale: as teclas são do popup (Tab, Esc, Espaço e Enter nos botões dele).
 
+import { toggleFullscreen } from "./fullscreen.js";
 import { copySelection, setPanelOpen, togglePanel } from "./panel.js";
 import * as player from "./player.js";
 import * as selection from "./selection.js";
@@ -71,6 +73,7 @@ const ACTIONS = {
   o: () => hasContext() && selection.markOut(state.cursor),
   m: () => player.toggleMute(),
   v: () => player.cycleSpeed(),
+  f: () => void toggleFullscreen(),
   Escape: escape,
   "\\": togglePanel,
 };
@@ -91,7 +94,7 @@ document.addEventListener("keydown", (event) => {
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
   const action = ACTIONS[key];
   if (!action || targetOwnsKey(event)) return;
-  if (!hasContext() && key !== "\\" && key !== "Escape") return;
+  if (!hasContext() && key !== "\\" && key !== "Escape" && key !== "f") return;
   event.preventDefault();
   if (key === " ") spaceHandled = true;
   action();

@@ -145,6 +145,7 @@ from .render.live import (
     SOURCE_MAX_SIDE,
     SOURCE_VIEW_KINDS,
 )
+from .render.chunks import MAX_PARALLEL_CHUNKS, MIN_CHUNK_S
 from .render.preview import (
     CPU_ENCODER_PRESET,
     CPU_VIDEO_ENCODER,
@@ -1638,6 +1639,21 @@ def collect_capabilities(model_dir: Path | None = None) -> dict[str, Any]:
                 "gpu_decode_max_video_inputs": GPU_MAX_VIDEO_INPUTS,
                 "fallback": "unwindowed",
                 "envelope": "decode",
+            },
+            # Full em trechos paralelos (2.25.0, `render/chunks.py`): vídeo em até `MAX_PARALLEL_CHUNKS` processos com
+            # emendas em cortes fora de camadas de imagem e vídeo, áudio numa passada só e junção sem recodificar. Sem
+            # trechos possíveis, ou se falham em todos os modos de aceleração, a full sai num processo só;
+            # `data.decode.chunks` informa quantos processos publicaram a full.
+            "parallel_chunks": {
+                "status": "available",
+                "default": "on",
+                "applies_to": ["render_full"],
+                "max_chunks": MAX_PARALLEL_CHUNKS,
+                "min_chunk_seconds": MIN_CHUNK_S,
+                "seams": "segment_cuts_outside_media_layers",
+                "single_process_when": ["short_timeline", "profile_filter", "unknown_frame_rate"],
+                "fallback": "single_process",
+                "envelope": "decode.chunks",
             },
             # Proxies (phase 4, F2/F3): `proxy build` é sempre explícito e só a preview os lê,
             # por `--proxy` (padrão `auto`); a full e a aprovação usam sempre os originais.

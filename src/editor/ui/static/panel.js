@@ -8,7 +8,8 @@
 // com o ponto da montagem em que aparece). "Ver fonte" (num segmento) e "Ir para a montagem" (numa parte usada) são
 // a ida e a volta entre os dois modos (`sources.js`). O painel também é recolhível (botão da barra superior ou
 // tecla `\`) e, abaixo de 1280px, abre como sobreposição. Sem permissão da área de transferência, o texto aparece
-// num campo selecionável dentro do painel.
+// num campo selecionável dentro do painel. A proporção do plano vai para `<html data-aspect>` (`syncAspect`), que o CSS usa
+// para pôr o palco de um plano 9:16 numa coluna à direita com o painel e a timeline à esquerda.
 
 import * as api from "./api.js";
 import { ROLE_LABELS } from "./roles.js";
@@ -49,6 +50,16 @@ export function setPanelOpen(open) {
 
 export function togglePanel() {
   setPanelOpen(!state.panelOpen);
+}
+
+/**
+ * Proporção do plano exibido em `<html data-aspect>` ("16:9", "9:16", ...), lida só pelo CSS: num plano 9:16, na
+ * Montagem e a partir de 1280px, o palco vira uma coluna à direita da altura toda e o painel e a timeline vão para a
+ * esquerda. Sem plano (troca de plano em curso) o valor anterior fica, para a grade não pular antes do plano novo chegar.
+ */
+function syncAspect() {
+  const ratio = state.plan?.profile?.aspect_ratio;
+  if (ratio) document.documentElement.dataset.aspect = ratio;
 }
 
 /** O painel abre aberto em tela larga (1280px ou mais) e recolhido nas menores, onde ele sobrepõe o palco. */
@@ -346,4 +357,5 @@ on("context", refresh);
 // Lista de pedidos sem área de transferência (`requests.js`): o mesmo campo de cópia manual.
 on("manual-copy", ({ text }) => showManual(text));
 on("plan", renderPanel);
+on("plan", syncAspect);
 renderPanel();

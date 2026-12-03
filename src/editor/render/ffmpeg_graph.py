@@ -455,6 +455,15 @@ def _linear_motion_expression(start: object, end: object, duration: float) -> st
     return f"({_number(start)}+({_number(end)}-{_number(start)})*{progress})"
 
 
+BACKGROUND_SLACK_FRAMES = 2
+"""Quadros a mais no canvas preto de `motion` e `reframe` (2.25.0), para o `overlay` terminar pela imagem, não pelo canvas.
+
+Com o canvas da duração exata do segmento, o `overlay` com `shortest=1` descartava o último quadro quando o canvas
+acabava junto com a imagem (medido: segmento de 100 quadros saía com 99 na full, e a grade repetia o 99º). Com folga, o
+fim é o da imagem (com o quadro clonado da base, `_video_segment_filter`), e a grade do plano corta o que sobra.
+"""
+
+
 def _scaled_overlay_graph(
     input_label: str,
     *,
@@ -492,7 +501,7 @@ def _scaled_overlay_graph(
         f"[{input_label}]scale={scale_options}[{scaled_label}]",
         (
             f"color=c=black:s={canvas_width}x{canvas_height}:r={rate}:"
-            f"d={_number(segment_duration)}{background_clock}[{background_label}]"
+            f"d={_number(segment_duration + BACKGROUND_SLACK_FRAMES / float(rate))}{background_clock}[{background_label}]"
         ),
         (
             f"[{background_label}][{scaled_label}]overlay="
@@ -692,8 +701,12 @@ def _video_segment_filter(
     review_source_origin: Fraction | None = None,
     color: _SourceColor | None = None,
     look: tuple[str, float] | None = None,
+    grid: bool = False,
 ) -> str:
     """Corta um vídeo e normaliza sua imagem para o canvas do perfil (qualquer proporção).
+
+    `grid` diz que o ramo segue para a grade de quadros do plano (`_frame_grid_chain`) fora da revisão: como na
+    revisão, `reframe` e `motion` ganham então um quadro clonado no fim da base, que a grade corta se sobrar.
 
     `crop` amplia até cobrir o canvas e recorta o centro (sem barras); `preserve` e `contain`
     cabem inteiros e preenchem o resto com preto. O canvas já chega na proporção do perfil,
@@ -761,12 +774,12 @@ def _video_segment_filter(
         chain_start = f"[{label}m]"
         filters = []
     filters.extend(tail)
-    if review_source_origin is not None and time_driven:
-        # Só a revisão: o `overlay` com `shortest=1` de `reframe` e `motion` (`_scaled_overlay_graph`) entrega um
-        # quadro a menos num segmento curto, e o `concat` propaga a falta até a janela sair com 149 de 150
-        # quadros (erro C, phase 19). Um quadro clonado no fim da base (`tpad`, o mesmo da grade) repõe a vaga
-        # e o `trim` da grade corta o que sobra. A full e a preview não passam por aqui (sem origem de fonte):
-        # o mesmo `tpad` nelas mudaria o número de quadros de renders já aprovados.
+    if (review_source_origin is not None or grid) and time_driven:
+        # O `overlay` com `shortest=1` de `reframe` e `motion` (`_scaled_overlay_graph`) entrega um quadro a menos num
+        # segmento curto, e sem reposição a janela da revisão saía com 149 de 150 quadros (erro C, phase 19). Um quadro
+        # clonado no fim da base (`tpad`, o mesmo da grade) repõe a vaga e o `trim` da grade corta o que sobra. Desde a
+        # 2.25.0 a full e a preview também seguem a grade (`grid`), então todas passam por aqui; sem taxa de quadros
+        # conhecida não há grade e o ramo é o de antes.
         filters.append("tpad=stop_mode=clone:stop=1")
     if reframe is not None:
         base_label = f"v{segment_index}base"
@@ -822,6 +835,49 @@ def _video_segment_filter(
         )
     filters.append("format=yuv420p")
     return f"{chain_prefix}{chain_start}{','.join(filters)}[v{segment_index}]"
+
+
+def timeline_frame_rate(document: Mapping[str, Any], validation: Mapping[str, Any]) -> Fraction | None:
+    """Razão exata da taxa de quadros da timeline: a da fonte do primeiro segmento, a do `-r` da preview e da full.
+
+    Fonte única da grade de quadros do plano, lida pelo grafo e por `render.live.review_frame_rate` (que acrescenta a
+    recusa da taxa inválida e o padrão de 25 fps da revisão). `None` quando a fonte não informa taxa ou ela é inválida:
+    o grafo então fica sem grade, como antes da 2.25.0.
+    """
+
+    first = str(document["segments"][0]["video"]["source_id"])
+    rate, invalid = validation.get("_video_frame_rates", {}).get(first, (None, False))
+    return None if invalid or rate is None else Fraction(rate)
+
+
+def _window_first_slot(
+    timeline_segments: Sequence[Mapping[str, Any]], window: TimeWindow, rate: Fraction
+) -> int | None:
+    """Vaga da grade em que começa a janela: a do primeiro segmento que a cruza, com o mesmo avanço do ramo dele.
+
+    É a mesma conta do ramo de vídeo em `build_ffmpeg_graph` (`ceil(início × taxa)` mais `round(skip × taxa)`), para
+    que o relógio global da janela e o primeiro quadro concatenado concordem. `None` se nenhum segmento cruza a janela.
+    """
+
+    for timeline_segment in timeline_segments:
+        skip = window.skip(float(timeline_segment["start_s"]), float(timeline_segment["end_s"]))
+        if skip is not None:
+            first = math.ceil(Fraction(str(timeline_segment["start_s"])) * rate)
+            return first + (round(Fraction(str(skip)) * rate) if skip else 0)
+    return None
+
+
+def _frame_grid_chain(segment_index: int, shift_s: float, rate: Fraction, first: int, last: int) -> str:
+    """Põe o ramo `v{i}` nas vagas `[first, last)` da grade de `rate` e devolve `vgrid{i}`, com relógio zerado.
+
+    Fonte única da grade da revisão e da full: o primeiro quadro do ramo vai para `shift_s`, o `fps` o leva à grade
+    (descartando ou repetindo quadros de fonte em outra taxa), um único quadro clonado fecha a borda fracionária do fim
+    sem preencher indefinidamente uma fonte truncada, e o `trim` por índice deixa exatamente `last - first` quadros.
+    """
+
+    return (f"[v{segment_index}]setpts=PTS+{_precise_number(shift_s)}/TB,"
+            f"fps=fps={rate.numerator}/{rate.denominator}:eof_action=pass,tpad=stop_mode=clone:stop=1,"
+            f"trim=start_pts={first}:end_pts={last},setpts=PTS-STARTPTS[vgrid{segment_index}]")
 
 
 def _audio_track_filter(
@@ -2062,6 +2118,12 @@ def build_ffmpeg_graph(
     reutilizada fora de ordem, preservando o seek do primeiro uso. A comparação quadro a quadro
     e amostra a amostra com a full prova que a política de entradas não altera o conteúdo.
 
+    Grade de quadros do plano (2.25.0): com a taxa da primeira fonte conhecida (`timeline_frame_rate`), cada ramo de
+    vídeo passa por `_frame_grid_chain` e ocupa as vagas `ceil(início × taxa)` a `ceil(fim × taxa)`, na full, na preview,
+    no ao vivo e (com os índices dela) na revisão; o vídeo segue o plano, como o áudio, e um trecho com janela de tempo
+    que começa num corte tem os mesmos quadros crus que o grafo inteiro nas mesmas vagas (render em trechos,
+    `render/chunks.py`). Os goldens de versões anteriores comparam o texto sem ela (`tests/support.py::without_frame_grid`).
+
     `profile.vignette`, `profile.grain` e `profile.letterbox` (phase 13) entram uma vez, depois da
     montagem e do relógio global e antes das camadas e das legendas (`_finish_filters`); sem eles o
     grafo é o anterior, byte a byte.
@@ -2077,6 +2139,18 @@ def build_ffmpeg_graph(
     live_start = review_window.start_s if review_window is not None else (window.start_s if window.active else 0.0)
     text_reference_width = int(validation["profile"]["full_width"])
     timeline_segments = list(validation["timeline"]["segments"])
+    # Grade de quadros do plano (2.25.0): a revisão traz a dela (`review_rate` e índices); a full, a preview e o ao vivo
+    # usam a taxa da primeira fonte, a mesma do `-r` da saída. Sem taxa conhecida não há grade e o grafo é o de antes.
+    plan_grid = None if review_window is not None else timeline_frame_rate(document, validation)
+    window_first_slot: int | None = None
+    # Instante em que o vídeo da janela começa no relógio global. Fora da grade é o T; na grade é o instante exato da vaga
+    # em que a janela começa, o mesmo `pts` que a full dá a esse quadro, e não o T arredondado a 6 casas, para as camadas
+    # e o texto (`enable` em tempo global) verem o mesmo instante que veem na full. O áudio continua começando em T.
+    video_start = live_start
+    if plan_grid is not None and window.active:
+        window_first_slot = _window_first_slot(timeline_segments, window, plan_grid)
+        if window_first_slot is not None:
+            video_start = float(Fraction(window_first_slot) / plan_grid)
     source_order = _used_source_ids(document, timeline_segments, window)
     source_records = {str(record["id"]): record for record in validation["sources"]}
     source_colors = _color_sources(document, validation)
@@ -2115,6 +2189,7 @@ def build_ffmpeg_graph(
                     review_source_origin=review_origins[segment_index] if review_origins is not None else None,
                     color=source_colors.get(str(segment["video"]["source_id"])),
                     look=_segment_look(timeline_segment, validation) if source_colors else None,
+                    grid=plan_grid is not None,
                 )
             )
             video_chain = segment["video"].get("filter")
@@ -2128,6 +2203,8 @@ def build_ffmpeg_graph(
                 parts.append(_user_video_chain(
                     f"v{segment_index}user", f"v{segment_index}", str(video_chain).strip(), canvas_width, canvas_height,
                 ))
+            segment_first_s = Fraction(str(timeline_segment["start_s"]))
+            segment_end_s = Fraction(str(timeline_segment["end_s"]))
             if review_window is not None and review_rate is not None:
                 # Quantiza cada segmento na grade global antes do concat. O PTS original e
                 # o pre-roll desde o keyframe preservam a fase mesmo com taxas diferentes.
@@ -2136,10 +2213,9 @@ def build_ffmpeg_graph(
                 # Primeiro quadro da grade que o segmento ocupa, independente da janela pedida: é nele
                 # que o primeiro quadro da fonte (o de `review_origins`) é ancorado, de modo que o
                 # segmento tenha o mesmo conteúdo por quadro em qualquer janela que o contenha.
-                segment_first = math.ceil(Fraction(str(timeline_segment["start_s"])) * review_rate)
+                segment_first = math.ceil(segment_first_s * review_rate)
                 first = max(review_frame_start, segment_first)
-                last = min(review_frame_end, math.ceil(Fraction(str(timeline_segment["end_s"])) * review_rate))
-                label = f"vgrid{segment_index}"
+                last = min(review_frame_end, math.ceil(segment_end_s * review_rate))
                 # Motion e reframe zeram o relógio após o overlay; devolvem a fase local.
                 local_shift = 0.0
                 if video_skip and (timeline_segment.get("reframe") is not None or "motion" in segment["video"]):
@@ -2150,21 +2226,28 @@ def build_ffmpeg_graph(
                 # quadro quando o corte é "no quadro" (S04E41: 1412,00002 quadros); ancorado em `start_s`,
                 # o `fps` arredondava o primeiro quadro para a vaga anterior, do segmento anterior, e o
                 # `trim` abaixo o descartava: um quadro omitido aqui e o último do segmento anterior
-                # repetido pelo `tpad`. Ancorado, o segmento ocupa a grade em ordem, como a full, que
-                # concatena os quadros que o `trim` mantém, e o `tpad` repõe só a vaga que o plano
-                # arredondado deixa no fim quando a fonte tem um quadro a menos que a grade.
-                # ponytail: nesse caso a revisão segue a grade do plano (repete o último quadro do
-                # segmento) e fica um quadro atrás da full, que concatena sem repor e adianta o que vem
-                # depois; manter a grade é o contrato de A19, mudar só se a grade passar a tolerar o
-                # arredondamento de 6 casas do plano (ceil com folga de frações de quadro).
+                # repetido pelo `tpad`. Ancorado, o segmento ocupa a grade em ordem, e o `tpad` repõe só a
+                # vaga que o plano arredondado deixa no fim quando a fonte tem um quadro a menos que a grade.
+                # Desde a 2.25.0 a full segue a mesma grade (ramo abaixo), então a revisão e a full mostram o
+                # mesmo quadro na mesma vaga também nesse caso.
                 global_shift = float(Fraction(segment_first) / review_rate) + local_shift
-                # O último quadro cobre o intervalo até o corte. Um único quadro da grade
-                # após `fps` fecha a borda fracionária, sem preencher uma fonte truncada
-                # indefinidamente; o consumidor confere a contagem antes de publicar.
-                parts.append(f"[v{segment_index}]setpts=PTS+{_precise_number(global_shift)}/TB,"
-                             f"fps=fps={review_rate.numerator}/{review_rate.denominator}:eof_action=pass,tpad=stop_mode=clone:stop=1,"
-                             f"trim=start_pts={first}:end_pts={last},setpts=PTS-STARTPTS[{label}]")
-                video_labels.append(label)
+                parts.append(_frame_grid_chain(segment_index, global_shift, review_rate, first, last))
+                video_labels.append(f"vgrid{segment_index}")
+            elif plan_grid is not None:
+                # Full, preview e ao vivo (2.25.0): o segmento ocupa as vagas `ceil(início × taxa)` a
+                # `ceil(fim × taxa)` do plano, com o primeiro quadro mantido pelo `trim` ancorado na primeira, como na
+                # revisão. Antes o vídeo seguia o relógio do `concat`, que um segmento de taxa diferente da saída
+                # empurrava para além do corte (S04E54: 2 quadros atrás do áudio, que segue o plano). Com T no meio do
+                # segmento, o primeiro quadro mantido é o de `in_s + skip`, que na full ocupa a vaga
+                # `início + round(skip × taxa)`. O ramo sai do `trim` com o relógio zerado (`setpts=PTS-STARTPTS`,
+                # também depois do `overlay` de `motion` e `reframe`), então o deslocamento é só o da vaga.
+                segment_first = math.ceil(segment_first_s * plan_grid)
+                first = segment_first + (round(Fraction(str(video_skip)) * plan_grid) if video_skip else 0)
+                last = math.ceil(segment_end_s * plan_grid)
+                parts.append(_frame_grid_chain(
+                    segment_index, float(Fraction(first) / plan_grid), plan_grid, first, last,
+                ))
+                video_labels.append(f"vgrid{segment_index}")
             else:
                 video_labels.append(f"v{segment_index}")
         if has_audio:
@@ -2187,10 +2270,10 @@ def build_ffmpeg_graph(
     )
 
     video_label = concat_video_label
-    if live_start:
+    if video_start:
         # A concatenação nasce em zero, que aqui é T; as camadas e o `enable` delas contam o tempo da
         # timeline, então o relógio global volta antes delas e é zerado só depois da última.
-        parts.append(f"[{video_label}]setpts=PTS+{_clock_shift(live_start)}[vglobal]")
+        parts.append(f"[{video_label}]setpts=PTS+{_clock_shift(video_start)}[vglobal]")
         video_label = "vglobal"
     finish = _finish_filters(document["profile"])
     if finish is not None:
@@ -2221,7 +2304,7 @@ def build_ffmpeg_graph(
                 font_file,
                 text_reference_width,
                 text_styles.get(layer_index),
-                window_start_s=live_start,
+                window_start_s=video_start,
                 surface_from_layer_start=review_window is not None,
             )
             parts.append(filter_part)
@@ -2253,15 +2336,21 @@ def build_ffmpeg_graph(
             filter_part, video_label = _text_layer_filter(
                 video_label, layer, caption_index, canvas_width, canvas_height,
                 font_file, text_reference_width, style, anchor_bottom=True,
-                window_start_s=live_start, surface_from_layer_start=review_window is not None,
+                window_start_s=video_start, surface_from_layer_start=review_window is not None,
             )
             parts.append(filter_part)
-    if live_start:
+    if video_start:
         parts.append(f"[{video_label}]setpts=PTS-STARTPTS[vlive]")
         video_label = "vlive"
     if window.end_s is not None and review_window is None:
-        # A janela genérica corta o resultado comum; a revisão já corta por índices exatos.
-        parts.append(f"[{video_label}]trim=duration={_precise_number(window.end_s - live_start)}[vbounded]")
+        # A janela genérica corta o resultado comum; a revisão já corta por índices exatos. Na grade do plano o corte é
+        # pelo número de vagas até `ceil(fim × taxa)`, o mesmo limite do último segmento, e não por duração: com o fim
+        # num corte, o trecho termina exatamente onde o próximo trecho começa (render da full em trechos).
+        if plan_grid is not None and window_first_slot is not None:
+            frame_count = math.ceil(Fraction(str(window.end_s)) * plan_grid) - window_first_slot
+            parts.append(f"[{video_label}]trim=end_frame={frame_count}[vbounded]")
+        else:
+            parts.append(f"[{video_label}]trim=duration={_precise_number(window.end_s - video_start)}[vbounded]")
         video_label = "vbounded"
     if source_colors:
         # Cor ativa: a saída declara BT.709/tv (decisão 3 da phase 21); sem cor ativa o grafo termina como sempre.

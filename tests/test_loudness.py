@@ -32,7 +32,7 @@ from editor.render.ffmpeg_graph import (
 from editor.render.full import render_full
 from editor.render.preview import render_preview
 from editor.ui import review as ui_review
-from tests.support import remove_tree, require_fixtures, require_tools, with_average_width_wrap, without_position_retiming
+from tests.support import remove_tree, require_fixtures, require_tools, with_average_width_wrap, without_frame_grid, without_position_retiming
 from tests.test_approval import remove_layers, write_legacy_approval
 from tests.test_full_render import (
     PROJECT_ROOT,
@@ -492,14 +492,15 @@ class GainFilterTests(unittest.TestCase):
             preview = build_ffmpeg_graph(document, validation, canvas_width=176, canvas_height=99, audio_gain_db=gain)
             review = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain)
             # Comparados sem o timestamp refeito no posicionamento da 2.16.1 (`without_position_retiming`) e com a quebra
-            # de "Paraty" de antes da 2.17.0 (`with_average_width_wrap`), as únicas mudanças de texto desde a 2.6.0.
-            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(full.filter_complex))), GOLDEN_2_6_0_FULL_NO_PROCESSING)
-            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(preview.filter_complex))), GOLDEN_2_6_0_PREVIEW_NO_PROCESSING)
+            # de "Paraty" de antes da 2.17.0 (`with_average_width_wrap`), e a full e a preview sem a grade de quadros do plano da
+            # 2.25.0 (`without_frame_grid`), as únicas mudanças de texto desde a 2.6.0.
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(without_frame_grid(full.filter_complex)))), GOLDEN_2_6_0_FULL_NO_PROCESSING)
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(without_frame_grid(preview.filter_complex)))), GOLDEN_2_6_0_PREVIEW_NO_PROCESSING)
             self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(review.filter_complex))), GOLDEN_2_6_0_REVIEW_AUDIO_NO_PROCESSING)
             # O `volume` por faixa (gain_db do plano) fica; depois do mix global nenhum filtro de processamento entra.
             self.assertTrue(full.filter_complex.endswith("[aglobal]"))
             for token in ("loudnorm", "alimiter", "asetpts=round"):
-                self.assertNotIn(token, without_position_retiming(full.filter_complex))
+                self.assertNotIn(token, without_position_retiming(without_frame_grid(full.filter_complex)))
 
     def test_a12_the_limiter_without_normalization_is_the_2_6_0_chain(self) -> None:
         """A12 (preservação): só com limiter, a cadeia é a da RENDER-07, byte a byte, e o ganho dado é ignorado."""
@@ -509,7 +510,7 @@ class GainFilterTests(unittest.TestCase):
         for gain in (None, 7.5):
             full = build_ffmpeg_graph(document, validation, canvas_width=320, canvas_height=180, audio_gain_db=gain)
             review = build_review_audio_graph(document, validation, 0.0, audio_gain_db=gain)
-            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(full.filter_complex))), GOLDEN_2_6_0_FULL_LIMITER_ONLY)
+            self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(without_frame_grid(full.filter_complex)))), GOLDEN_2_6_0_FULL_LIMITER_ONLY)
             self.assertEqual(sha256(with_average_width_wrap(without_position_retiming(review.filter_complex))), GOLDEN_2_6_0_REVIEW_AUDIO_LIMITER_ONLY)
 
     def test_a12_the_gain_enters_before_the_limiter_which_keeps_margin_oversampling_and_timestamps(self) -> None:

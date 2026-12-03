@@ -26,7 +26,7 @@ from editor.render.ffmpeg_graph import FfmpegGraph, _scaled_font_size, build_ffm
 from editor.render.full import render_full
 from editor.render.preview import render_preview
 from tests.test_full_render import temporary_leftovers
-from tests.support import remove_tree, require_fixtures, require_tools, without_position_retiming
+from tests.support import remove_tree, require_fixtures, require_tools, without_frame_grid, without_position_retiming
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -1226,9 +1226,10 @@ class TextScaleTests(unittest.TestCase):
                         canvas_width=full_width,
                         canvas_height=canvas_height,
                     )
-                    # Sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`).
+                    # Sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`) e sem a grade
+                    # de quadros do plano da 2.25.0 (`without_frame_grid`).
                     self.assertEqual(
-                        hashlib.sha256(without_position_retiming(full_graph.filter_complex).encode("utf-8")).hexdigest(),
+                        hashlib.sha256(without_position_retiming(without_frame_grid(full_graph.filter_complex)).encode("utf-8")).hexdigest(),
                         golden,
                     )
                     self.assertIn("fontsize=32:", full_graph.filter_complex)

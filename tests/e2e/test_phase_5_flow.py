@@ -298,7 +298,7 @@ class PhaseFiveFlowTests(unittest.TestCase):
                 full["data"]["approval"],
                 {"approved_at": approval["approved_at"], "plan_sha256": approval["plan_sha256"]},
             )
-            self.assertEqual(full["data"]["decode"], {"windowed": True, "inputs": 2, "sources": [SOURCE_ID]})
+            self.assertEqual(full["data"]["decode"], {"windowed": True, "inputs": 2, "sources": [SOURCE_ID], "chunks": 1})
             self.assertNotIn("proxy", full["data"])
             self.assertEqual((full["data"]["video"]["width"], full["data"]["video"]["height"]), FULL_SIZE)
             self.assertEqual(full["data"]["profile"], profile)

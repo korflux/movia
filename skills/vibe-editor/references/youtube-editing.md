@@ -408,7 +408,7 @@ Para um vídeo horizontal para o YouTube, o ponto de partida é MP4, vídeo H.26
 
 Para Shorts, Reels e TikTok o ponto de partida é o mesmo formato (MP4, H.264, AAC em 48 kHz) em 9:16, 1080x1920, e para feed em 1:1 (1080x1080) ou 4:5 (1080x1350); conferir as exigências e a duração máxima da plataforma na hora de publicar.
 
-No editor, o perfil escolhe a proporção (seção 1.4): no `16:9` a full segue `max_full_width`, e nas demais proporções ela sai no tamanho fixo de plataforma. A full usa H.264 com preset `veryfast`, ou NVENC `p3` quando se passa `--accel gpu`, que usa decode CUDA e alivia a CPU mas não é mais rápido. A qualidade do vídeo é escolhida por `--quality`:
+No editor, o perfil escolhe a proporção (seção 1.4): no `16:9` a full segue `max_full_width`, e nas demais proporções ela sai no tamanho fixo de plataforma. A full usa H.264 com preset `veryfast`, ou NVENC `p3` quando se passa `--accel gpu`. Desde a 2.25.0 a full sai em até 4 trechos paralelos quando a timeline passa de 2 minutos; nesse caso use `--accel gpu` na full, porque os 4 encoders `libx264` disputariam a CPU (S04E54: 13 min 58 s antes, 7 min 47 s com trechos e `--accel gpu`). A qualidade do vídeo é escolhida por `--quality`:
 
 | Preset | CPU (`libx264`) | GPU (NVENC) | Quando usar |
 |---|---|---|---|

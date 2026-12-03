@@ -60,6 +60,9 @@ e o tempo de codificação da CPU sobe até 1,3x no `high` e 1,7x no `max` (prat
 Depois da full, meça o bitrate com `ffprobe` e, se ainda ficar abaixo da fonte, suba o preset e avise
 o usuário do tamanho final.
 
+Com GPU disponível (`capabilities`: `render.gpu_acceleration.status` `available`), acrescente `--accel gpu`: a full
+sai em trechos paralelos (`data.decode.chunks`) e o NVENC libera a CPU para eles.
+
 ```text
-.venv\Scripts\python.exe -B -m editor render full --workdir "<workdir>" --quality high --json
+.venv\Scripts\python.exe -B -m editor render full --workdir "<workdir>" --quality high --accel gpu --json
 ```

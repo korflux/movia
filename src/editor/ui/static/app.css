@@ -1,7 +1,7 @@
 /* Interface de revisão, modos Montagem e Fonte (marca MovIA, docs/design/telas): tokens, grade e componentes.
    Tema escuro único. Fontes e recursos só de /static/ (a CSP não aceita outra origem).
    Ordem do arquivo: tokens, base, shell, barra superior, controles, palco, transporte, timeline, painel,
-   modo Fonte, popup de aprovação, toast e responsivo. O modo vem de `<html data-mode>` ("assembly" ou "source"). */
+   modo Fonte, popup de aprovação, toast, tela cheia e responsivo. O modo vem de `<html data-mode>` ("assembly" ou "source"). */
 
 /* --- Fontes da marca (locais, OFL; licenças em ofl-*.txt ao lado) --- */
 @font-face {
@@ -541,6 +541,67 @@ button, input, textarea { font: inherit; color: inherit; }
 .shell[data-panel="open"] ~ .toast { right: calc(320px + 16px); }
 .toast.show { opacity: 1; transform: none; visibility: visible; transition: opacity 180ms ease-out, transform 180ms ease-out; }
 
+/* --- Tela cheia do palco (P8, A12 e A13 do catálogo; fullscreen.js) ---
+   Só o `#stage` vai para a tela cheia: player na tela toda em fundo preto, faixa do topo e barra da montagem (`.fs-only`)
+   e o transporte de sempre sobre a imagem, na base, numa linha só (também no 9:16, cuja coluna estreita o quebra em duas).
+   `#stage` nos seletores ganha da grade do 9:16 em especificidade. Com `.fs-idle` (reproduzindo, mouse parado) as faixas e
+   o ponteiro somem, salvo com foco de teclado dentro do palco. Fora do `#stage`, nada aparece na tela cheia (toast,
+   faixa de erro, rodapé): o erro do player continua por cima do vídeo. */
+.fs-only { display: none; }
+#stage:fullscreen { display: block; position: relative; width: 100vw; height: 100vh; background: #000; }
+#stage:fullscreen .player { position: absolute; inset: 0; background: #000; }
+#stage:fullscreen .player video, #stage:fullscreen .player .scrub { background: #000; }
+#stage:fullscreen .source-origin, #stage:fullscreen .source-picker, #stage:fullscreen .chip-start { display: none; }
+/* Resolução e proxy: no canto direito, logo acima da barra da montagem. */
+#stage:fullscreen .chip-end { top: auto; right: 28px; bottom: 104px; }
+#stage:fullscreen .fs-top {
+  display: flex; align-items: center; gap: 12px; position: absolute; top: 0; left: 0; right: 0; z-index: 4; height: 84px;
+  box-sizing: border-box; padding: 0 28px; background: linear-gradient(180deg, rgb(0 0 0 / 72%), rgb(0 0 0 / 0%));
+}
+.fs-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fs-meta { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.fs-seal { display: inline-flex; align-items: center; height: 28px; padding: 0 12px; border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 8px; background: rgb(12 13 16 / 78%); font-weight: 500; white-space: nowrap; }
+.fs-seal:empty { display: none; }
+.fs-exit { background: rgb(12 13 16 / 78%); border-color: rgb(255 255 255 / 12%); }
+#stage:fullscreen .transport {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 4; height: auto;
+  grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr); grid-template-areas: none;
+  padding: 120px 28px 18px; border: 0;
+  background: linear-gradient(0deg, rgb(0 0 0 / 82%) 0%, rgb(0 0 0 / 60%) 55%, rgb(0 0 0 / 0%));
+}
+#stage:fullscreen .transport-start, #stage:fullscreen .timecode, #stage:fullscreen .transport-end { grid-area: auto; }
+#stage:fullscreen .timecode { justify-self: center; font-size: 19px; }
+#stage:fullscreen .transport .icon-btn:not(.play-btn) { color: #e2e5e9; }
+#stage:fullscreen .transport .seg { background: rgb(12 13 16 / 70%); }
+#stage:fullscreen #btn-fullscreen { background: rgb(255 255 255 / 12%); color: var(--text); }
+/* Barra da montagem: faixa fina com área de clique maior (o `::before` invisível). */
+#stage:fullscreen .fs-bar {
+  display: block; position: absolute; left: 28px; right: 28px; bottom: 84px; z-index: 5; height: 6px;
+  border-radius: 3px; background: rgb(255 255 255 / 18%); cursor: pointer; touch-action: none;
+}
+.fs-bar::before { content: ""; position: absolute; inset: -10px 0; }
+.fs-cuts { position: absolute; inset: 0; pointer-events: none; }
+.fs-cuts i { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: #000; }
+.fs-done { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--text); pointer-events: none; }
+.fs-sel { position: absolute; top: -3px; bottom: -3px; min-width: 2px; border-radius: 3px; pointer-events: none;
+  background: rgb(255 106 61 / 28%); box-shadow: inset 0 0 0 1px rgb(255 106 61 / 80%); }
+.fs-knob { position: absolute; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; pointer-events: none;
+  background: var(--accent); box-shadow: 0 0 0 3px rgb(255 106 61 / 30%); }
+.fs-hover { position: absolute; bottom: 16px; transform: translateX(-50%); padding: 4px 8px; border-radius: 6px; white-space: nowrap;
+  pointer-events: none; background: #1f2228; border: 1px solid var(--border-strong); font-size: 11px; }
+#stage:fullscreen .fs-hint {
+  display: inline-flex; align-items: center; gap: 8px; position: absolute; top: 28px; left: 50%; z-index: 6; transform: translateX(-50%);
+  height: 36px; padding: 0 14px; border-radius: 10px; background: rgb(12 13 16 / 82%); border: 1px solid rgb(255 255 255 / 10%);
+  color: #d5d9df; white-space: nowrap;
+}
+#stage:fullscreen .fs-hint:empty { display: none; }
+#stage:fullscreen .fs-top, #stage:fullscreen .fs-bar, #stage:fullscreen .transport, #stage:fullscreen .chip-end {
+  transition: opacity 200ms ease-out;
+}
+#stage:fullscreen.fs-idle:not(:has(:focus-visible)) { cursor: none; }
+#stage:fullscreen.fs-idle:not(:has(:focus-visible)) :is(.fs-top, .fs-bar, .transport, .chip-end) { opacity: 0; pointer-events: none; }
+
 /* --- Responsivo (design.md, "Responsivo e estados") --- */
 /* A partir de 1280px o modo Fonte ganha a coluna da lista de fontes (240px) à esquerda do palco. */
 @media (min-width: 1280px) {
@@ -558,6 +619,49 @@ button, input, textarea { font: inherit; color: inherit; }
     grid-template-areas: "topbar topbar" "status status" "sources stage" "timeline timeline" "foot foot";
   }
   :root[data-mode="source"] .zone-sources { display: grid; }
+
+  /* Plano 9:16 na Montagem (`<html data-aspect>`, de panel.js): o palco vira uma coluna à direita da altura toda, com a
+     largura do vídeo vertical que cabe nela (mínimo de 500px, para o transporte em duas linhas caber), e o painel e a
+     timeline ficam à esquerda, um sobre o outro; painel recolhido, a timeline sobe e ocupa a coluna esquerda inteira. No
+     modo Fonte a imagem é a do bruto (que pode ser horizontal) e a grade volta à de sempre. Abaixo de 1280px também não
+     muda: o painel sobreposto ao palco e o Esc que o fecha (shortcuts.js) dependem dessa grade. */
+  :root[data-mode="assembly"][data-aspect="9:16"] {
+    --transport-h: 92px;
+    --timeline-h: max(240px, 46vh);
+    --portrait-stage-w: max(500px, calc((100dvh - 52px - var(--foot-h) - var(--transport-h)) * 9 / 16));
+  }
+  :root[data-mode="assembly"][data-aspect="9:16"] .shell {
+    grid-template-columns: minmax(0, 1fr) var(--portrait-stage-w);
+    grid-template-areas:
+      "topbar topbar"
+      "status status"
+      "panel stage"
+      "timeline stage"
+      "foot foot";
+  }
+  :root[data-mode="assembly"][data-aspect="9:16"] .shell[data-panel="closed"] {
+    grid-template-areas: "topbar topbar" "status status" "timeline stage" "timeline stage" "foot foot";
+  }
+  :root[data-mode="assembly"][data-aspect="9:16"] .zone-stage { border-left: 1px solid var(--border); }
+  :root[data-mode="assembly"][data-aspect="9:16"] .zone-panel { border-left: 0; }
+  /* O painel ganha a largura da coluna esquerda: os botões e a lista de atalhos não esticam além do que pedem. */
+  :root[data-mode="assembly"][data-aspect="9:16"] .panel-keys { max-width: 440px; }
+  :root[data-mode="assembly"][data-aspect="9:16"] .panel-foot { align-items: flex-start; }
+  :root[data-mode="assembly"][data-aspect="9:16"] .panel-foot .btn-wide { width: auto; min-width: 320px; }
+  /* Transporte em duas linhas na coluna estreita: navegação e timecode em cima, seleção, ritmo e volume embaixo. */
+  :root[data-mode="assembly"][data-aspect="9:16"] .transport {
+    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-areas: "start tc" "end end";
+    align-content: center; row-gap: 8px;
+  }
+  :root[data-mode="assembly"][data-aspect="9:16"] .transport-start { grid-area: start; }
+  :root[data-mode="assembly"][data-aspect="9:16"] .timecode { grid-area: tc; justify-self: end; font-size: 16px; }
+  :root[data-mode="assembly"][data-aspect="9:16"] .transport-end { grid-area: end; }
+  /* Toast acima da timeline, no canto direito da coluna esquerda (o botão do painel fica à esquerda, sem cobertura). */
+  :root[data-mode="assembly"][data-aspect="9:16"] .toast,
+  :root[data-mode="assembly"][data-aspect="9:16"] .shell[data-panel="open"] ~ .toast {
+    right: calc(var(--portrait-stage-w) + 16px); bottom: calc(var(--timeline-h) + var(--foot-h) + 16px);
+  }
 }
 /* Abaixo de 1280px: o painel vira sobreposição ao abrir, sobre o player; a lista de fontes vira o seletor.
    A folga de `--transport-h` embaixo deixa a barra de transporte (tempo, velocidade, volume) livre, sem painel por cima. */
@@ -580,6 +684,8 @@ button, input, textarea { font: inherit; color: inherit; }
   .workdir { max-width: 14ch; }
   .zone-topbar { gap: 8px; padding: 0 8px; }
   .seg-item span, .seg-tabs .seg-item span { padding: 0 8px; }
+  /* O volume encurta para o botão de tela cheia caber no transporte inteiro (A15, 800px com o painel aberto). */
+  .transport .range { width: 56px; }
   /* Com o seletor de plano na barra, o hash curto cede o lugar (o título do seletor e o popup de aprovação o mostram). */
   .zone-topbar:has(.plan-picker:not([hidden])) .hash { display: none; }
 }
@@ -592,6 +698,7 @@ button, input, textarea { font: inherit; color: inherit; }
 @media (prefers-reduced-motion: reduce) {
   .toast, .toast.show { transition: none; transform: none; }
   .modal[open] { animation: none; }
+  #stage:fullscreen :is(.fs-top, .fs-bar, .transport, .chip-end) { transition: none; }
   .spinner { animation: none; border-top-color: rgb(255 255 255 / 25%); border-right-color: var(--text); }
   .btn-busy::before { animation: none; border-top-color: rgb(11 18 32 / 30%); border-right-color: var(--accent-text); }
 }

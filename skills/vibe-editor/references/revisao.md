@@ -170,9 +170,10 @@ montagem por `extract frames --timeline`, sem `preview.mp4`:
 O atalho `preview` equivale ao longo acima com envelope `render preview`. Os longos permanecem válidos.
 
 `render preview` e `render full` aceitam `--accel gpu` (padrão `none`), que usa decode CUDA e NVENC e cai
-para CPU se a GPU falhar. Ele deixa o render até 8x mais leve para a CPU, mas não é mais rápido; use
-somente quando `capabilities` informar `render.gpu_acceleration.status` como `available` e o usuário
-precisar da CPU livre. O envelope informa o modo realmente usado em `video.accel`.
+para CPU se a GPU falhar. Na preview ele deixa o render até 8x mais leve para a CPU, mas não é mais rápido.
+Na full, que desde a 2.25.0 sai em trechos paralelos (`data.decode.chunks`), passe `--accel gpu` sempre que
+`capabilities` informar `render.gpu_acceleration.status` como `available`: os trechos dividem a CPU e o NVENC
+tira deles a codificação. O envelope informa o modo realmente usado em `video.accel`.
 
 Os renders leem só os trechos das fontes que a timeline usa (janelas de decode), por padrão e
 sem flag; `data.decode` informa se isso ocorreu. A preview usa `--proxy auto` (padrão), que lê

@@ -637,7 +637,7 @@ class WindowedRenderTests(unittest.TestCase):
             # A aprovação vincula a preview vigente; as duas fulls partem da mesma aprovação.
             approve_workdir(workdir)
             with windows_disabled():
-                self.assertEqual(render_full(workdir)["decode"], unwindowed)
+                self.assertEqual(render_full(workdir)["decode"], {**unwindowed, "chunks": 1})
             outputs["full"]["plain"] = output_framemd5(workdir / "full.mp4")
             self.assertTrue(render_full(workdir)["decode"]["windowed"])
             outputs["full"]["windowed"] = output_framemd5(workdir / "full.mp4")

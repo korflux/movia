@@ -48,7 +48,7 @@ from editor.render.preview import (
 )
 from tests.support import (
     remove_tree, require_fixtures, require_tools, with_average_width_wrap, with_rounded_layer_placement, without_layer_pad,
-    without_position_retiming,
+    without_frame_grid, without_position_retiming,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -171,15 +171,17 @@ def _artifact_digests(graph, records: list[dict], duration: float, rate: float |
 
     O grafo entra sem o timestamp refeito no posicionamento do áudio da 2.16.1 (`without_position_retiming`) e sem a
     borda transparente da camada da 2.17.0 (`without_layer_pad`) e com a quebra de "Paraty" de antes da 2.17.0
-    (`with_average_width_wrap`), as únicas mudanças de texto desde o golden; as provas de cada uma estão em
-    `tests/test_audio_tracks_render.py`, `tests/test_layer_position.py` e `tests/test_preview_render.py`.
+    (`with_average_width_wrap`) e, na preview e na full, sem a grade de quadros do plano da 2.25.0 (`without_frame_grid`;
+    os grafos da revisão já tinham a dela), as únicas mudanças de texto desde o golden; as provas de cada uma estão em
+    `tests/test_audio_tracks_render.py`, `tests/test_layer_position.py`, `tests/test_preview_render.py` e
+    `tests/test_full_grid.py`.
     """
 
     command = _build_ffmpeg_arguments(
         graph, records, Path("staging.mp4"), filter_script=Path("filter.txt"), duration_seconds=duration,
         frame_rate=rate, accel=accel, audio_bitrate=audio_bitrate,
     )
-    return _sha(with_average_width_wrap(without_layer_pad(without_position_retiming(graph.filter_complex)))), _command_digest(command)
+    return _sha(with_average_width_wrap(without_layer_pad(without_position_retiming(without_frame_grid(graph.filter_complex))))), _command_digest(command)
 
 
 def characterize_plan(workdir: Path) -> tuple[str, dict[str, tuple[str, str]]]:
@@ -222,7 +224,7 @@ def characterize_plan(workdir: Path) -> tuple[str, dict[str, tuple[str, str]]]:
         )
     live = prepare_live(workdir, document, validation, 0.3, "full", audio_gain_db=gain)
     arguments = live_arguments(live, Path("filter.txt"), stream_output_arguments(live))
-    digests["stream-full"] = (_sha(with_rounded_layer_placement(with_average_width_wrap(without_layer_pad(without_position_retiming(live.graph.filter_complex))))), _command_digest(arguments, validation))
+    digests["stream-full"] = (_sha(with_rounded_layer_placement(with_average_width_wrap(without_layer_pad(without_position_retiming(without_frame_grid(live.graph.filter_complex)))))), _command_digest(arguments, validation))
     return str(validation["plan_sha256"]), digests
 
 
