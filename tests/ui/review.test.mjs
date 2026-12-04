@@ -1101,6 +1101,102 @@ test('busca apos encerramento reabre vinculo e apresenta o quadro pedido', async
   await controller.dispose();
 });
 
+test('busca e play durante a reabertura interna esperam a sessao nova em vez de falhar', async () => {
+  FakeMediaSource.instances=[];const server=reviewServer();let releaseOpen=null;
+  const fetch=async(url,options)=>{
+    if(url==='/api/review/open' && server.calls.some(c=>c.url==='/api/review/open')) {
+      server.calls.push({url,options});const frame=Math.floor(Number(JSON.parse(options.body).t)*25);
+      await new Promise(resolve=>{releaseOpen=resolve;});
+      return new Response(JSON.stringify({ok:true,data:{lease:'nova',first_frame:frame,
+        rate_num:25,rate_den:1,duration_s:20,width:640,height:360,audio:false}}));
+    }
+    return server.fetch(url,options);
+  };
+  const load=await modules(browserGlobals(fetch));const review=await load('review.js');
+  const video=new FakeVideo();const controller=review.createReviewPlayer({video});
+  try {
+    await controller.open({plan_sha256:'a',sources_fingerprint:'b',res:'1/2'},0);
+    await controller.seek(19);for(let i=0;i<5;i++)await new Promise(setImmediate);
+    assert.equal(FakeMediaSource.instances.at(-1).readyState,'ended');
+    // A busca depois do fim reabre o vinculo; a segunda busca e o play chegam enquanto a sessao esta nula.
+    const reopening=controller.seek(2);
+    for(let i=0;i<20&&!releaseOpen;i++)await new Promise(setImmediate);
+    assert.ok(releaseOpen);
+    assert.equal(controller.hasSession(),true);
+    const next=controller.seek(3),playing=controller.play();
+    releaseOpen();
+    await Promise.all([reopening,next,playing]);
+    assert.equal(video.currentTime,3);
+    assert.equal(server.calls.filter(c=>c.url==='/api/review/open').length,2);
+  } finally {releaseOpen?.();await controller.dispose();}
+});
+
+test('busca que chega com a primeira janela da reabertura em curso nao a cancela', async () => {
+  FakeMediaSource.instances=[];const server=reviewServer();let reopened=false,releaseWindow=null;
+  const fetch=async(url,options)=>{
+    if(url==='/api/review/open' && server.calls.some(c=>c.url==='/api/review/open')) {
+      server.calls.push({url,options});reopened=true;const frame=Math.floor(Number(JSON.parse(options.body).t)*25);
+      return new Response(JSON.stringify({ok:true,data:{lease:'nova',first_frame:frame,
+        rate_num:25,rate_den:1,duration_s:20,width:640,height:360,audio:false}}));
+    }
+    // A primeira janela depois da reabertura fica presa: a sessao nova ja existe, a reabertura ainda nao terminou.
+    if(url.startsWith('/api/review/video') && reopened && !releaseWindow) {
+      await new Promise(resolve=>{releaseWindow=resolve;});
+    }
+    return server.fetch(url,options);
+  };
+  const load=await modules(browserGlobals(fetch));const review=await load('review.js');
+  const video=new FakeVideo();const controller=review.createReviewPlayer({video});
+  try {
+    await controller.open({plan_sha256:'a',sources_fingerprint:'b',res:'1/2'},0);
+    await controller.seek(19);for(let i=0;i<5;i++)await new Promise(setImmediate);
+    assert.equal(FakeMediaSource.instances.at(-1).readyState,'ended');
+    const reopening=controller.seek(2);
+    for(let i=0;i<40&&!releaseWindow;i++)await new Promise(setImmediate);
+    assert.ok(releaseWindow);
+    const next=controller.seek(3);
+    for(let i=0;i<5;i++)await new Promise(setImmediate);
+    releaseWindow();
+    await Promise.all([reopening,next]);
+    assert.equal(controller.hasSession(),true);
+    assert.equal(video.currentTime,3);
+    assert.equal(server.calls.filter(c=>c.url==='/api/review/open').length,2);
+  } finally {releaseWindow?.();await controller.dispose();}
+});
+
+test('reabertura interna que falha libera o player para abrir revisao nova no tentar de novo', async () => {
+  FakeMediaSource.instances=[];
+  const plan={plan_sha256:'a',sources_fingerprint:'b',frame_rate:25,duration_s:20,segments:[],layers:[],sources:[]};
+  const env=bootstrapGlobals('',plan),server=reviewServer();let opens=0;
+  env.globals.fetch=async(url,options)=>{
+    if(url==='/api/review/open' && ++opens===2)
+      return new Response(JSON.stringify({ok:false,error:{code:'PLAYBACK_FAILED',message:'Plano indisponível.'}}),{status:500});
+    if(url==='/api/review/open') {
+      const frame=Math.floor(Number(JSON.parse(options.body).t)*25);
+      return new Response(JSON.stringify({ok:true,data:{lease:`L${opens}`,first_frame:frame,
+        rate_num:25,rate_den:1,duration_s:20,width:640,height:360,audio:false}}));
+    }
+    if(url.startsWith('/api/state'))return new Response(JSON.stringify({ok:true,data:{workdir_name:'Teste',preferences_id:'a'.repeat(64),
+      resolutions:['full','1/2','1/3','1/4'],state:'ready',error:null,plan,approval:null}}));
+    return server.fetch(url,options);
+  };
+  const settle=async(done)=>{for(let i=0;i<40&&!done();i++)await new Promise(setImmediate);};
+  const load=await modules(env.globals);await load('app.js');
+  await settle(()=>opens===1&&FakeMediaSource.instances.length===1);
+  const player=await load('player.js');
+  player.scrubTo(19);await settle(()=>FakeMediaSource.instances.at(-1).readyState==='ended');
+  assert.equal(FakeMediaSource.instances.at(-1).readyState,'ended');
+  // A busca depois do fim reabre o vinculo, e essa reabertura falha: a revisao fica sem sessao.
+  player.scrubTo(2);await settle(()=>!env.nodes.get('player-error').hidden);
+  assert.equal(env.nodes.get('player-error').hidden,false);
+  assert.equal(env.nodes.get('player-error-text').textContent,'Plano indisponível.');
+  env.nodes.get('player-retry').dispatchEvent(new Event('click'));
+  await settle(()=>opens===3&&env.nodes.get('player-error').hidden);
+  for(let i=0;i<10;i++)await new Promise(setImmediate);
+  assert.equal(opens,3);
+  assert.equal(env.nodes.get('player-error').hidden,true);
+});
+
 test('append que termina depois de outra busca nao conserva janela obsoleta', async () => {
   FakeMediaSource.instances=[];const server=reviewServer();
   const load=await modules(browserGlobals(server.fetch));const review=await load('review.js');

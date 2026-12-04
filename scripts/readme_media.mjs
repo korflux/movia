@@ -121,21 +121,19 @@ async function main() {
       await sleep(extraMs);
     };
     // Se o player mostrar "Não foi possível preparar a reprodução", usa o "Tentar de novo" da própria interface até
-    // três vezes e registra cada tentativa em `retries`; se não resolver, interrompe a geração. Com cache frio o áudio
-    // da revisão pode responder 500 na abertura (`.erros-encontrados/2026-11-19-audio-da-revisao-500-na-abertura-com-cache-frio.md`).
+    // três vezes e registra cada tentativa, com a mensagem exibida, em `retries`; se não resolver, interrompe a geração.
+    // É rede de segurança para falha transitória; numa geração normal `retries` sai vazio.
     const recover = async (step) => {
       const failed = () => evaluate(`!document.getElementById('player-error').hidden`);
+      const shownError = () => evaluate(`document.getElementById('player-error').textContent.replace(/\\s+/g, ' ').trim()`);
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         if (!(await failed())) return;
-        retries.push(`${step} (${attempt})`);
+        retries.push(`${step} (${attempt}): ${await shownError()}`);
         await evaluate(`document.getElementById('player-retry').click(); true`);
         await sleep(3000);
         await settle(1500);
       }
-      if (await failed()) {
-        const shown = await evaluate(`document.getElementById('player-error').textContent.replace(/\\s+/g, ' ').trim()`);
-        throw new Error(`o player não preparou a reprodução em ${step}: ${shown}`);
-      }
+      if (await failed()) throw new Error(`o player não preparou a reprodução em ${step}: ${await shownError()}`);
     };
     // Grava quadros do GIF por `durationMs`, cada um com o tempo real até o próximo.
     let last = null;
@@ -255,8 +253,9 @@ async function main() {
     await settle(1500);
     await shot("fonte");
 
-    // 7. Vertical: o plano `shorts` (9:16) pelo seletor de planos, numa página recarregada na Montagem. Trocar de plano
-    // no fim da jornada longa deixava o player em erro com cache frio (ver o registro citado em `recover`).
+    // 7. Vertical: o plano `shorts` (9:16) pelo seletor de planos, numa página recarregada na Montagem. As 45 setas
+    // seguidas podem chegar enquanto a revisão reabre o vínculo (o ganho do áudio que fica pronto, a busca antes de um
+    // trecho silencioso): é o caso que a espera de `requireSession` em `review.js` cobre.
     await mode("assembly");
     await load(options.url);
     await evaluate(`(() => {

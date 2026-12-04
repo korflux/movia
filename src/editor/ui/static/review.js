@@ -206,6 +206,8 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
   // em qualquer ponto), e o fluxo vigente comecou em `audioFeedStart` (s): o trecho do buffer que o contem e o que ele alimenta.
   let audioContinuous=false, audioFeedStart=0;
   let openContext=null, heartbeatTimer=null, hiddenContext=null, silentFrom=null;
+  // Reabertura interna em curso no mesmo vinculo (`reopen`): enquanto ela dura, `seek` e `play` esperam por ela.
+  let reopening=null;
   let ready=[], versionOutdated=false;
   // Medicao do ganho de normalizacao no servidor (phase 15, decisao 14): enquanto dura, o servidor serve o video e o scrub na
   // hora; o audio sai mudo (204) ate a estimativa no PCM e depois com ela (UI-04, 2.23.0). `measuring` e o que o ultimo estado
@@ -747,7 +749,7 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     if(!session||!session.audio||(audioBuffer&&!regain)||!active(mine)||versionOutdated||!openContext)return;
     const wasPlaying=!video.paused, at=video.currentTime, context=openContext;
     try {
-      await open(context,at,{retainLease:true});
+      await reopen(context,at);
       if(wasPlaying)await play();
     } catch(error) {
       if(active(mine)&&error?.name!=='AbortError'&&!waitForVersion(error))
@@ -828,13 +830,34 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     }
   }
 
-  async function seek(t) {
+  /**
+   * Reabre no mesmo vinculo (a busca depois do fim ou antes de um trecho silencioso, e `resumeAudio`). Quem chama `seek` ou
+   * `play` durante a reabertura (as setas do teclado, o play do player) espera por ela em `requireSession`, nas duas metades:
+   * antes da resposta do servidor a sessao e nula (`open` comeca com `dispose`) e a busca falharia com "Revisão não
+   * iniciada."; depois dela a sessao ja existe, mas a busca cancelaria (`videoAbort`) a primeira janela da propria reabertura,
+   * que entao falharia e descartaria a sessao sem aviso.
+   */
+  function reopen(context,t) {
+    const pending=open(context,t,{retainLease:true});
+    reopening=pending;
+    const clear=()=>{if(reopening===pending)reopening=null;};
+    pending.then(clear,clear);
+    return pending;
+  }
+  /** Espera a reabertura interna em curso e garante a sessao; sem sessao depois dela (falhou ou foi cancelada), falha. */
+  // ponytail: espera sem prazo; se uma reabertura travar, as buscas e o play travam junto com ela (antes falhavam na hora). Dar prazo a `open` quando isso aparecer.
+  async function requireSession() {
+    while(reopening) {try{await reopening;}catch{}}
     if(!session)throw new Error('Revisão não iniciada.');
+  }
+
+  async function seek(t) {
+    await requireSession();
     const frame=indexAt(t);
     // Ao voltar antes de um trecho silencioso, o novo MediaSource admite a trilha antes do primeiro append.
     if(media.readyState==='ended' || (!audioBuffer && silentFrom!==null && frame<silentFrom)) {
       const wasPlaying=!video.paused, context=openContext;
-      await open(context,t,{retainLease:true});
+      await reopen(context,t);
       if(wasPlaying)await play();
       return;
     }
@@ -864,9 +887,10 @@ export function createReviewPlayer({video, onStatus=()=>{}, onRanges=()=>{}, onF
     void finishMedia(mine);
     if(!video.paused)prepareNext(currentWindow,mine);
   }
-  async function play() {if(!session)throw new Error('Revisão não iniciada.');await video.play();prepareNext(currentWindow,generation);notifyAudio();}
+  async function play() {await requireSession();await video.play();prepareNext(currentWindow,generation);notifyAudio();}
   function pause() {video.pause();}
   function release() {globalThis.removeEventListener?.('pagehide',pagehide);globalThis.removeEventListener?.('pageshow',pageshow);video.removeEventListener('timeupdate',finishAudioIfNeeded);video.removeEventListener('timeupdate',onProgress);video.removeEventListener('waiting',onStall);video.removeEventListener('play',notifyAudio);return dispose();}
   function snap(t) {return session ? targetTime(indexAt(t)) : t;}
-  return {open,seek,play,pause,dispose,release,snap,waitForVersion,waitingForVersion:()=>versionOutdated};
+  return {open,seek,play,pause,dispose,release,snap,waitForVersion,waitingForVersion:()=>versionOutdated,
+    hasSession:()=>session!==null||reopening!==null};
 }

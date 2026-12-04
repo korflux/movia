@@ -389,6 +389,8 @@ async function showReviewFrame(t, playAfter) {
   streamStart = 0;
   streamLoading = true;
   refreshSpinner();
+  // Etapa em curso, para a etiqueta da falha dizer onde ela aconteceu.
+  let step = "abertura";
   try {
     if (!reviewStarted) {
       await reviewClosing;
@@ -406,12 +408,15 @@ async function showReviewFrame(t, playAfter) {
       reviewStarted = true;
       applySpeed(); // a abertura trocou `video.src`; o padrão já valia, a reaplicação só confirma a velocidade
       const frame = Math.floor(requested * opened.rate.num / opened.rate.den + 1e-9);
+      step = "busca";
       if (frame !== opened.firstFrame) await review.seek(requested);
     } else {
+      step = "busca";
       await review.seek(requested);
     }
     if (mine !== reviewRequest || state.mode !== "assembly") return;
     if (!review.waitingForVersion()) reviewRecoveryKey = null;
+    step = "reprodução";
     if (playAfter && state.playing) await review.play();
   } catch (error) {
     if (mine === reviewRequest && error?.name !== "AbortError") {
@@ -419,10 +424,13 @@ async function showReviewFrame(t, playAfter) {
       if (review.waitForVersion(error)) { refreshSpinner(); return; }
       const wasPlaying = state.playing;
       state.playing = false;
+      // Uma reabertura interna que falhou deixa a revisão sem sessão: descartá-la faz o "Tentar de novo" abrir uma nova
+      // em vez de buscar numa que não existe mais. Com a sessão viva (erro de uma busca), ela e as regiões prontas ficam.
+      if (!review.hasSession()) abandonStream();
       streamStart = null;
       // Erro da API já traz a mensagem segura do servidor; o do navegador ganha a etapa e a etiqueta (`failureTag`).
       showError("playback", error instanceof api.ApiError ? error.message
-        : failureMessage("Não foi possível preparar a reprodução.", "abertura", error));
+        : failureMessage("Não foi possível preparar a reprodução.", step, error));
       if (wasPlaying) emit("play");
       refreshSpinner();
     }
