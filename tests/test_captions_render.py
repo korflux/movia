@@ -32,10 +32,6 @@ from tests.test_preview_render import run_module, workspace_tempdir
 from tests.test_text_style import read_rgb_frame
 
 
-EVIDENCE = Path(__file__).resolve().parents[1] / "tmp-captions-evidence"
-"""PNGs locais ignorados para a inspeção renderizada do coordenador, sem mídia versionada."""
-
-
 def render_plan(source: Path, aspect: str, declared: bool) -> dict:
     """Uma jornada com jump cut, replace, texto hostil e camada branca sob a legenda."""
     style = {
@@ -105,7 +101,7 @@ class CaptionsRenderTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Gera uma fonte única local e preserva somente PNGs ignorados de evidência."""
+        """Gera uma fonte única local e a pasta de PNGs de evidência, ambas dentro do trabalho temporário."""
         cls.workspace = workspace_tempdir()
         cls.root = cls.workspace.__enter__()
         cls.source = cls.root / "source.mp4"
@@ -115,11 +111,12 @@ class CaptionsRenderTests(unittest.TestCase):
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(cls.source),
         ], capture_output=True, check=True)
-        EVIDENCE.mkdir(exist_ok=True)
+        cls.evidence = cls.root / "evidence"
+        cls.evidence.mkdir()
 
     @classmethod
     def tearDownClass(cls) -> None:
-        """Limpa os vídeos descartáveis, mantendo as imagens para a inspeção visual."""
+        """Remove o trabalho temporário inteiro, vídeos e PNGs de evidência incluídos."""
         cls.workspace.__exit__(None, None, None)
 
     def test_render_journey_default_and_declared_boxes_in_both_aspects(self) -> None:
@@ -191,7 +188,7 @@ class CaptionsRenderTests(unittest.TestCase):
                             subprocess.run([
                                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
                                 "-vf", f"select=eq(n\\,{index})", "-frames:v", "1",
-                                str(EVIDENCE / f"{workdir.name}-{kind}-{index}.png"),
+                                str(self.evidence / f"{workdir.name}-{kind}-{index}.png"),
                             ], capture_output=True, check=True)
                         self.assertAlmostEqual(bounds[0][3], bounds[1][3], delta=2)
                         self.assertGreater(bounds[1][3] - bounds[1][2], 1.5 * (bounds[0][3] - bounds[0][2]))

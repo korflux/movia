@@ -146,7 +146,7 @@
 - `LICENSE.md`: Functional Source License 1.1 com licença futura Apache 2.0 (FSL-1.1-ALv2).
 - `README.md` e `docs/media/`: apresentação pública do projeto, com as capturas e o GIF da interface de revisão gerados por `scripts/readme_media.py`.
 - `AGENTS.md`: fonte única editável das regras e do mapa do projeto.
-- `.agents/rules/vibeflow.md`: ponte que faz agentes que leem `.agents/rules/` carregarem o `AGENTS.md`. O histórico de specs, planos e reviews das fases (`.vibeflow/`) foi removido em 2026-12-02 e fica só no git.
+- `.agents/rules/agents.md`: ponte que faz agentes que leem `.agents/rules/` carregarem o `AGENTS.md`. O histórico de specs, planos e reviews das fases (`.vibeflow/`) foi removido em 2026-12-02 e fica só no git.
 - `.erros-encontrados/`: registros de problemas fora do escopo encontrados durante as verificações.
 - `skills/vibe-editor/`: skill que ensina agentes a conduzir o fluxo de edição de vídeo local, incluindo verificação do ambiente, análise, revisão na interface (`ui start`), aprovação (botão ou `approve`) e full, com a preview como exportação opcional. O `SKILL.md` é o núcleo lido em toda sessão (abaixo de 32 KB, conferido em `tests/test_vibe_editor_skill.py`); o detalhe por tópico fica em `references/plano-recursos.md` (campos de cada recurso do plano), `references/analise-fala.md` (`cuts suggest` e `captions suggest`), `references/revisao.md` (interface, cache, diagnóstico, `ui clean` e preview) e `references/entrega.md` (`render captions` e `--quality`), lidos sob demanda.
   - `references/youtube-editing.md`: padrão de qualidade de edição para YouTube, válido para qualquer vídeo de qualquer pessoa (fluxo, regra de cortes, texto na tela com fonte, áudio, entrega) e a tabela de decisões de estilo.
